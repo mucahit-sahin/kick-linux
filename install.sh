@@ -4,10 +4,10 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 prefix="${HOME}/.local"
 
-if [[ ! -x "${root}/target/release/kick-lite" ]]; then
-    echo "Release binary not found; running cargo build --release..."
-    (cd "${root}" && cargo build --release)
-fi
+# Always let cargo decide whether a rebuild is needed (it is a no-op when the
+# sources are unchanged). Checking only for the binary's existence would keep
+# installing a stale release after source changes.
+(cd "${root}" && cargo build --release)
 
 install -Dm755 "${root}/target/release/kick-lite" "${prefix}/bin/kick-lite"
 install -Dm644 "${root}/io.github.kicklite.KickLite.desktop" \
