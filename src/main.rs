@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod discord;
 mod download;
 mod fmt;
 mod mpv;

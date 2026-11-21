@@ -32,6 +32,8 @@ Player — video playback with quality, speed and silence controls:
 - Play/pause, seeking, volume and fullscreen controls
 - Skip silent parts in replays (VOD), can be toggled on/off
 - Silence threshold (dB) and minimum silence duration adjustable from the menu
+- Discord Rich Presence while watching a livestream or a replay (off by default,
+  toggle from the app menu)
 - Store followed channels in `~/.config/kick-lite/config.json`
 - Wayland and X11 support
 - Does not load visual thumbnails or chat; keeps memory usage low
@@ -72,6 +74,22 @@ home page, or **Open in mini player** on a channel page. These controls appear
 only while at least one stream is already playing. Clicking one opens the
 player screen: the current stream stays in the main view and the new one
 appears as a mini tile. Click a mini player to make it the focused stream.
+
+## Discord Rich Presence
+
+Open the app menu (three dots) and enable **Discord Rich Presence**. It starts
+**disabled** and the choice is saved in `~/.config/kick-lite/config.json`.
+While enabled, the stream title, channel, whether it is live or a replay and
+the playback time are shown in Discord as long as something is playing (full
+view or a mini player). The status is cleared when playback stops or the app
+exits.
+
+The desktop Discord client must be running; the feature talks to its local IPC
+socket and needs no additional libraries. The registered Discord Application
+ID is `CLIENT_ID` in `src/discord.rs`. To use your own Discord app, replace it
+with the ID from https://discord.com/developers/applications. You may also
+upload an image named `kicklite` to that app's Art Assets to give the presence
+an icon (without it, only the text and time are shown).
 
 ## Installation
 

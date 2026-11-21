@@ -6,7 +6,7 @@ pub mod home;
 pub mod multi;
 pub mod player;
 
-use crate::{api, config, download, fmt, mpv};
+use crate::{api, config, discord, download, fmt, mpv};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
@@ -99,6 +99,8 @@ pub struct App {
     pub language: RefCell<String>,
 
     pub cfg: RefCell<config::Config>,
+    /// Discord Rich Presence client (enabled/disabled from the app menu).
+    pub discord: RefCell<discord::RichPresence>,
     /// Rolling RMS history used to derive the automatic silence threshold.
     auto_levels: RefCell<Vec<f64>>,
     /// Last threshold derived from the audio; `None` until enough samples exist.
@@ -143,6 +145,10 @@ fn build_menu(english: bool) -> gio::Menu {
         Some("app.silence-settings"),
     );
     model.append(
+        Some("Discord Rich Presence"),
+        Some("app.discord-rpc"),
+    );
+    model.append(
         Some(if english {
             "Close mini players"
         } else {
@@ -176,6 +182,7 @@ fn build_menu(english: bool) -> gio::Menu {
 
 impl App {
     pub fn new(gtk_app: &adw::Application, player: mpv::Player, cfg: config::Config) -> Rc<Self> {
+        let discord_enabled = cfg.discord_rpc;
         let window = adw::ApplicationWindow::builder()
             .application(gtk_app)
             .title("Kick Lite")
@@ -403,6 +410,7 @@ impl App {
             mini_seq: Cell::new(0),
             language: RefCell::new(language),
             cfg: RefCell::new(cfg),
+            discord: RefCell::new(discord::RichPresence::new()),
             auto_levels: RefCell::new(Vec::new()),
             auto_db: Cell::new(None),
             last_auto_apply: Cell::new(None),
@@ -428,6 +436,7 @@ impl App {
         });
         download::cleanup(&app.cfg.borrow().downloads);
         app.apply_language();
+        app.discord.borrow_mut().set_enabled(discord_enabled);
 
         {
             let a = app.clone();
@@ -446,6 +455,7 @@ impl App {
         setup_actions(gtk_app, &app);
         install_language_actions(gtk_app, &app);
         install_silence_settings_action(gtk_app, &app);
+        install_discord_action(gtk_app, &app);
         install_multi_actions(gtk_app, &app);
         {
             let a = app.clone();
@@ -999,6 +1009,7 @@ impl App {
                 let cfg = a.cfg.borrow().clone();
                 let _ = config::save(&cfg);
                 a.drain_minis();
+                a.discord.borrow_mut().shutdown();
                 a.player.shutdown();
                 // Timeouts hold the App with an Rc and can keep the main loop alive.
                 // End the application when the last window closes.
@@ -2484,6 +2495,112 @@ impl App {
         }
     }
 
+    // ---- Discord Rich Presence ----
+
+    /// Toggles the feature, persists the choice and updates presence at once.
+    fn set_discord_rpc(self: &Rc<Self>, enabled: bool) {
+        {
+            let mut cfg = self.cfg.borrow_mut();
+            if cfg.discord_rpc == enabled {
+                return;
+            }
+            cfg.discord_rpc = enabled;
+        }
+        self.discord.borrow_mut().set_enabled(enabled);
+        let cfg = self.cfg.borrow().clone();
+        if let Err(err) = config::save(&cfg) {
+            self.toast(&format!(
+                "{}: {err}",
+                self.text("Ayar kaydedilemedi", "Could not save settings")
+            ));
+        }
+    }
+
+    /// Publishes the playing stream (full view or mini player) on every tick,
+    /// or clears the presence when nothing is playing.
+    fn update_discord(&self) {
+        if !self.cfg.borrow().discord_rpc {
+            return;
+        }
+        let activity = if matches!(self.phase.get(), Phase::Ended) {
+            None
+        } else {
+            self.current_media
+                .borrow()
+                .as_ref()
+                .map(|media| self.discord_activity(media))
+        };
+        self.discord.borrow_mut().update(activity.as_ref());
+    }
+
+    fn discord_activity(&self, media: &Media) -> discord::Activity {
+        let channel = self
+            .current_channel
+            .borrow()
+            .as_ref()
+            .filter(|ch| media.slug.as_deref() == Some(ch.slug.as_str()))
+            .map(|ch| ch.display_name().to_string())
+            .or_else(|| media.slug.clone())
+            .unwrap_or_default();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let live = media.kind == MediaKind::Live;
+        let (start, end) = if live {
+            (Some(now), None)
+        } else {
+            // For replays show the elapsed time and the remaining time so
+            // Discord can display a countdown.
+            let pos = self.player.position().unwrap_or(media.start).max(0.0);
+            let start = now.saturating_sub(pos as i64);
+            let end = media
+                .duration
+                .map(|duration| now + (duration - pos).max(0.0) as i64);
+            (Some(start), end)
+        };
+
+        let state = if channel.is_empty() {
+            self.text(
+                if live { "Canlı yayın" } else { "Yayın tekrarı" },
+                if live { "Live stream" } else { "Replay" },
+            )
+            .to_string()
+        } else {
+            format!(
+                "{} · {}",
+                self.text(if live { "Canlı" } else { "Tekrar" }, if live { "Live" } else { "Replay" }),
+                channel
+            )
+        };
+        let details = if media.title.trim().is_empty() {
+            if channel.is_empty() {
+                "Kick Lite".to_string()
+            } else {
+                channel.clone()
+            }
+        } else {
+            fmt::shorten(&media.title, 120)
+        };
+        let url = media
+            .slug
+            .as_ref()
+            .filter(|slug| !slug.is_empty())
+            .map(|slug| format!("https://kick.com/{slug}"));
+
+        discord::Activity {
+            details: fmt::shorten(&details, 120),
+            state: fmt::shorten(&state, 120),
+            large_text: fmt::shorten(&details, 120),
+            small_text: "Kick Lite".to_string(),
+            start,
+            end,
+            button_label: self.text("Kick'te İzle", "Watch on Kick").to_string(),
+            url,
+        }
+    }
+
     // ---- player loop ----
 
     fn tick(self: &Rc<Self>) {
@@ -2497,6 +2614,7 @@ impl App {
             mini.player.borrow().poll_events();
         }
         self.sample_auto_silence();
+        self.update_discord();
 
         if self.stack.visible_child_name().as_deref() != Some("player") {
             return;
@@ -2727,6 +2845,22 @@ fn install_silence_settings_action(gtk_app: &adw::Application, app: &Rc<App>) {
     let action = gio::SimpleAction::new("silence-settings", None);
     let a = app.clone();
     action.connect_activate(move |_, _| a.show_silence_settings());
+    gtk_app.add_action(&action);
+}
+
+/// Checkable menu item. A stateful GAction makes GTK show a checkmark next to
+/// the item, and keeps it in sync when the state changes.
+fn install_discord_action(gtk_app: &adw::Application, app: &Rc<App>) {
+    let enabled = app.cfg.borrow().discord_rpc;
+    let action = gio::SimpleAction::new_stateful("discord-rpc", None, &enabled.to_variant());
+    let a = app.clone();
+    action.connect_change_state(move |action, value| {
+        let next = value
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or_else(|| !action.state().and_then(|v| v.get::<bool>()).unwrap_or(false));
+        action.set_state(&next.to_variant());
+        a.set_discord_rpc(next);
+    });
     gtk_app.add_action(&action);
 }
 

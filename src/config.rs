@@ -71,6 +71,10 @@ pub struct Config {
     /// Minimum silence duration to report (seconds).
     #[serde(default = "default_silence_duration")]
     pub silence_duration: f64,
+    /// Show Discord Rich Presence while watching a stream or replay.
+    /// Off by default.
+    #[serde(default)]
+    pub discord_rpc: bool,
     #[serde(default)]
     pub resume_positions: HashMap<String, f64>,
     #[serde(default)]
@@ -102,6 +106,7 @@ impl Default for Config {
             auto_silence: false,
             silence_noise_db: default_silence_noise(),
             silence_duration: default_silence_duration(),
+            discord_rpc: false,
             resume_positions: HashMap::new(),
             resume_videos: Vec::new(),
             downloads: Vec::new(),
@@ -166,3 +171,20 @@ pub fn save(cfg: &Config) -> Result<()> {
     fs::rename(tmp, config_path())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn discord_rich_presence_is_off_by_default() {
+        assert!(!Config::default().discord_rpc);
+    }
+
+    #[test]
+    fn discord_rich_presence_defaults_to_off_when_missing_from_json() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.discord_rpc);
+    }
+}
+
