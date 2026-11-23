@@ -11,10 +11,15 @@ depends=('gtk4' 'libadwaita' 'mpv' 'libglvnd' 'hicolor-icon-theme')
 # mpv provides libmpv and libglvnd provides libEGL/libGL, all needed at link time.
 makedepends=('rust' 'cargo' 'pkgconf' 'gtk4' 'libadwaita' 'mpv' 'libglvnd')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('4eb0f682d2e2f8ad107d73b214ac78fb26b117589c842d95df5a8a3ce93900e2')
+sha256sums=('12788822b30cb07c8de1354f29a433f558267bb17312d200ae2bc72df6221988')
 
 build() {
   cd "$srcdir/kick-linux-$pkgver"
+  # Some distros (e.g. CachyOS) add -flto to the default CFLAGS. The `ring`
+  # crate (rustls -> ureq) compiles a C static library which would then contain
+  # GCC LTO bytecode that rust-lld cannot read, causing undefined ring_core_*
+  # symbols at link time. Strip LTO from the flags passed to the `cc` crate.
+  export CFLAGS="$(printf '%s' "$CFLAGS" | sed -E 's/(^| )-flto[^ ]*//g')"
   cargo build --release --locked
 }
 

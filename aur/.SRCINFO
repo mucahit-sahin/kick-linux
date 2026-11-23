@@ -18,6 +18,6 @@ pkgbase = kick-lite
 	depends = libglvnd
 	depends = hicolor-icon-theme
 	source = kick-lite-0.2.0.tar.gz::https://github.com/mucahit-sahin/kick-linux/archive/refs/tags/v0.2.0.tar.gz
-	sha256sums = 4eb0f682d2e2f8ad107d73b214ac78fb26b117589c842d95df5a8a3ce93900e2
+	sha256sums = 12788822b30cb07c8de1354f29a433f558267bb17312d200ae2bc72df6221988
 
 pkgname = kick-lite
