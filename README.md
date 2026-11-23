@@ -93,6 +93,24 @@ an icon (without it, only the text and time are shown).
 
 ## Installation
 
+### Arch Linux / CachyOS (AUR)
+
+```bash
+yay -S kick-lite
+# or
+paru -S kick-lite
+```
+
+To build from the AUR source package without a helper:
+
+```bash
+git clone https://aur.archlinux.org/kick-lite.git
+cd kick-lite
+makepkg -si
+```
+
+### Local user install
+
 To install for the local user:
 
 ```bash

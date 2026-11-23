@@ -1,13 +1,15 @@
 # Maintainer: Mücahit Şahin <mucahitsahin786@gmail.com>
 pkgname=kick-lite
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='A lightweight Kick.com livestream and replay player'
 arch=('x86_64')
 url='https://github.com/mucahit-sahin/kick-linux'
 license=('MIT')
-depends=('gtk4' 'libadwaita' 'mpv' 'hicolor-icon-theme')
-makedepends=('rust' 'cargo' 'pkgconf')
+depends=('gtk4' 'libadwaita' 'mpv' 'libglvnd' 'hicolor-icon-theme')
+# gtk4/libadwaita provide the pkg-config files used by the Rust GTK crates;
+# mpv provides libmpv and libglvnd provides libEGL/libGL, all needed at link time.
+makedepends=('rust' 'cargo' 'pkgconf' 'gtk4' 'libadwaita' 'mpv' 'libglvnd')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('4eb0f682d2e2f8ad107d73b214ac78fb26b117589c842d95df5a8a3ce93900e2')
 
