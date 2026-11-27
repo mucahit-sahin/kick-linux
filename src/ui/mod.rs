@@ -115,6 +115,9 @@ pub struct App {
     pub vods_error: RefCell<Option<String>>,
 
     pub current_media: RefCell<Option<Media>>,
+    /// Quality tiers offered by the current stream, kept so the picker can be
+    /// rebuilt when the remembered selection changes.
+    pub variants: RefCell<Vec<api::Variant>>,
     pub media_seq: Cell<u64>,
     channel_seq: Cell<u64>,
     return_page: Cell<&'static str>,
@@ -421,6 +424,7 @@ impl App {
             vods_loaded: Cell::new(false),
             vods_error: RefCell::new(None),
             current_media: RefCell::new(None),
+            variants: RefCell::new(Vec::new()),
             media_seq: Cell::new(0),
             channel_seq: Cell::new(0),
             return_page: Cell::new("home"),
@@ -1807,12 +1811,13 @@ impl App {
                     if a.media_seq.get() != seq {
                         return;
                     }
-                    a.page().set_variants(&a, variants);
+                    a.page().set_variants(&a, &variants);
+                    a.apply_remembered_quality(&variants);
                 },
             );
         } else {
             self.page().quality_btn.set_sensitive(false);
-            self.page().set_variants(self, Vec::new());
+            self.page().set_variants(self, &[]);
         }
         self.refresh_stream_actions();
     }
@@ -2106,11 +2111,12 @@ impl App {
                     if a.media_seq.get() != seq {
                         return;
                     }
-                    a.page().set_variants(&a, variants);
+                    a.page().set_variants(&a, &variants);
+                    a.apply_remembered_quality(&variants);
                 },
             );
         } else {
-            self.page().set_variants(self, Vec::new());
+            self.page().set_variants(self, &[]);
         }
     }
 
@@ -2124,6 +2130,44 @@ impl App {
         }
     }
 
+    /// Persists the quality tier chosen in the player so the next video or
+    /// livestream can start with it. `None` means automatic (best available).
+    fn remember_quality(self: &Rc<Self>, quality: Option<String>) {
+        {
+            let mut cfg = self.cfg.borrow_mut();
+            if cfg.quality == quality {
+                return;
+            }
+            cfg.quality = quality;
+        }
+        let cfg = self.cfg.borrow().clone();
+        if let Err(err) = config::save(&cfg) {
+            eprintln!("Could not save quality setting: {err}");
+        }
+        // Refresh the checkmark in the (still open) quality picker.
+        let variants = self.variants.borrow().clone();
+        self.page().set_variants(self, &variants);
+    }
+
+    /// Re-applies the remembered quality to a freshly opened stream. Variant
+    /// URLs are stream-specific, so the tier is matched by its visible label.
+    fn apply_remembered_quality(self: &Rc<Self>, variants: &[api::Variant]) {
+        let Some(label) = self.cfg.borrow().quality.clone() else {
+            return;
+        };
+        let Some(variant) = variants.iter().find(|v| v.label() == label) else {
+            return;
+        };
+        let already = self
+            .current_media
+            .borrow()
+            .as_ref()
+            .map_or(false, |media| media.url == variant.url);
+        if !already {
+            self.switch_quality(Some(variant.url.clone()), variant.label());
+        }
+    }
+
     pub fn switch_quality(self: &Rc<Self>, url: Option<String>, label: String) {
         let Some(mut media) = self.current_media.borrow().clone() else {
             return;
@@ -2134,8 +2178,10 @@ impl App {
         if media.kind == MediaKind::Vod && pos > 0.5 {
             self.resume_pending.set(Some(pos));
         }
+        let auto = url.is_none();
         media.url = url.unwrap_or_else(|| media.master.clone());
         self.current_media.replace(Some(media.clone()));
+        self.remember_quality(if auto { None } else { Some(label.clone()) });
         self.page().quality_btn.set_label(&label);
         self.page().quality_popover.popdown();
         self.phase.set(Phase::Loading);

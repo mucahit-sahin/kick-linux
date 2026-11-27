@@ -26,7 +26,8 @@ Player — video playback with quality, speed and silence controls:
   a mini player). Mini players start
   muted and can be unmuted individually; they can be closed one by one or all
   at once from the menu.
-- HLS quality selection
+- HLS quality selection; the last chosen quality is remembered for the next
+  video or livestream
 - Download replays in the quality of your choice and watch them later offline
   (stored under `~/.local/share/kick-lite/downloads`, listed on the home page)
 - Play/pause, seeking, volume and fullscreen controls

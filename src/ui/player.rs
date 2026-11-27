@@ -662,10 +662,26 @@ impl PlayerPage {
         self.mini_click_area.set_visible(enabled);
     }
 
-    pub fn set_variants(&self, app: &Rc<App>, variants: Vec<api::Variant>) {
+    pub fn set_variants(&self, app: &Rc<App>, variants: &[api::Variant]) {
         clear_container(&self.quality_box);
+        app.variants.replace(variants.to_vec());
 
-        let auto = gtk::Button::with_label(app.text("Otomatik (en iyi)", "Auto (best)"));
+        // Mark the tier that will be used for this stream (and remembered for
+        // the next one). Offline downloads have a fixed quality, so no mark.
+        let remembered = self
+            .quality_btn
+            .is_sensitive()
+            .then(|| app.cfg.borrow().quality.clone())
+            .flatten();
+        // A tier that is not offered here falls back to auto.
+        let selected = remembered.filter(|label| variants.iter().any(|v| &v.label() == label));
+        let auto_text = app.text("Otomatik (en iyi)", "Auto (best)");
+        let auto_label = if selected.is_none() {
+            format!("✓ {auto_text}")
+        } else {
+            auto_text.to_string()
+        };
+        let auto = gtk::Button::with_label(&auto_label);
         auto.set_has_frame(false);
         auto.set_halign(gtk::Align::Fill);
         auto.add_css_class("flat");
@@ -692,15 +708,19 @@ impl PlayerPage {
 
         for variant in variants {
             let label = variant.label();
-            let button = gtk::Button::with_label(&label);
+            let display = if selected.as_deref() == Some(label.as_str()) {
+                format!("✓ {label}")
+            } else {
+                label.clone()
+            };
+            let button = gtk::Button::with_label(&display);
             button.set_has_frame(false);
             button.set_halign(gtk::Align::Fill);
             button.add_css_class("flat");
             button.set_width_request(120);
             let url = variant.url.clone();
-            let display = label.clone();
             let a = app.clone();
-            button.connect_clicked(move |_| a.switch_quality(Some(url.clone()), display.clone()));
+            button.connect_clicked(move |_| a.switch_quality(Some(url.clone()), label.clone()));
             self.quality_box.append(&button);
         }
     }

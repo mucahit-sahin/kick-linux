@@ -75,6 +75,10 @@ pub struct Config {
     /// Off by default.
     #[serde(default)]
     pub discord_rpc: bool,
+    /// Quality tier chosen in the player (e.g. "720p"), reused for the next
+    /// video or livestream. `None` means automatic (best available).
+    #[serde(default)]
+    pub quality: Option<String>,
     #[serde(default)]
     pub resume_positions: HashMap<String, f64>,
     #[serde(default)]
@@ -107,6 +111,7 @@ impl Default for Config {
             silence_noise_db: default_silence_noise(),
             silence_duration: default_silence_duration(),
             discord_rpc: false,
+            quality: None,
             resume_positions: HashMap::new(),
             resume_videos: Vec::new(),
             downloads: Vec::new(),
@@ -186,5 +191,20 @@ mod tests {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert!(!cfg.discord_rpc);
     }
-}
 
+    #[test]
+    fn remembered_quality_defaults_to_auto() {
+        assert_eq!(Config::default().quality, None);
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.quality, None);
+    }
+
+    #[test]
+    fn remembered_quality_survives_a_config_round_trip() {
+        let cfg: Config = serde_json::from_str(r#"{"quality":"720p"}"#).unwrap();
+        assert_eq!(cfg.quality.as_deref(), Some("720p"));
+        let json = serde_json::to_string(&cfg).unwrap();
+        let restored: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.quality.as_deref(), Some("720p"));
+    }
+}
