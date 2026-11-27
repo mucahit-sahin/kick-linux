@@ -320,7 +320,10 @@ impl PlayerPage {
             last_user_change: Rc::new(Cell::new(None)),
             hide_generation: Cell::new(0),
             controls_visible: Cell::new(true),
-            paused_icon: Cell::new(false),
+            // The play button starts with the play icon, i.e. the "paused"
+            // state. Keep the cached flag in sync with that icon so the first
+            // sync during playback actually swaps it to the pause icon.
+            paused_icon: Cell::new(true),
             english: Cell::new(false),
         }
     }
