@@ -203,7 +203,7 @@ impl PlayerPage {
         skip_silence.set_has_frame(false);
         skip_silence.add_css_class("video-button");
         skip_silence.add_css_class("video-toggle");
-        skip_silence.set_tooltip_text(Some("Skip silent parts in replays"));
+        skip_silence.set_tooltip_text(Some("Skip silent parts in replays and rewound live streams"));
 
         let silence_btn = gtk::Button::from_icon_name("preferences-system-symbolic");
         silence_btn.set_tooltip_text(Some("Silence settings"));
@@ -661,9 +661,9 @@ impl PlayerPage {
             "Sessiz atla"
         });
         self.skip_silence.set_tooltip_text(Some(if english {
-            "Skip silent parts in replays"
+            "Skip silent parts in replays and rewound live streams"
         } else {
-            "Yayın tekrarlarında sessiz kısımları atla"
+            "Tekrarlarda ve geri sarılmış canlı yayınlarda sessiz kısımları atla"
         }));
         self.silence_btn.set_tooltip_text(Some(if english {
             "Silence settings"
@@ -757,6 +757,13 @@ impl PlayerPage {
         }));
     }
 
+    /// Shows/hides the silence-skipping controls. Visible in replays (VODs) and
+    /// in rewound live streams (timeshift); hidden at the live edge.
+    pub fn set_silence_visible(&self, visible: bool) {
+        self.skip_silence.set_visible(visible);
+        self.silence_btn.set_visible(visible);
+    }
+
     /// Marks the player as rewound: the LIVE badge turns into a "go to live"
     /// button until playback returns to the live edge.
     pub fn set_rewound(&self, rewound: bool) {
@@ -801,7 +808,8 @@ impl PlayerPage {
             self.live_controls_spacer.set_visible(false);
             self.seek.set_sensitive(true);
         }
-        // Silence skipping only makes sense in replays (VODs).
+        // Silence skipping is available in replays (VODs). It is re-enabled
+        // for rewound live streams separately via `set_silence_visible`.
         self.skip_silence.set_visible(!live);
         self.silence_btn.set_visible(!live);
         self.pos.set_text("0:00");

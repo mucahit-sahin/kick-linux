@@ -25,6 +25,16 @@ pub enum MediaKind {
     Vod,
 }
 
+/// Silence skipping is allowed in replays (VODs) and in rewound live streams
+/// (timeshift, `dvr_active`). It is off at the live edge. This does not change
+/// the user's saved `skip_silence` preference; it only gates `silence_allowed`.
+pub(crate) fn silence_allowed_for(kind: MediaKind, dvr_active: bool) -> bool {
+    match kind {
+        MediaKind::Vod => true,
+        MediaKind::Live => dvr_active,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Media {
     pub kind: MediaKind,
@@ -1874,6 +1884,8 @@ impl App {
             .set_label(if catch_up { "2x" } else { "1x" });
 
         self.page().set_media(&media);
+        self.page().set_silence_visible(media.kind == MediaKind::Vod);
+        self.reset_auto_silence();
         self.current_media.replace(Some(media.clone()));
         self.show_full_player();
         self.stack.set_visible_child_name("player");
@@ -2265,6 +2277,7 @@ impl App {
         self.live_catch_up.set(false);
         focused.player.set_speed(1.0);
         focused.speed_btn.set_label("1x");
+        focused.set_silence_visible(false);
         target.set_controls_visible(true);
         target.set_mini_click_enabled(false);
         target.mini_close.set_visible(false);
@@ -2310,6 +2323,7 @@ impl App {
         } else {
             self.page().set_variants(self, &[]);
         }
+        self.update_silence_state();
         // The promoted stream may have its own ongoing recording.
         if incoming.kind == MediaKind::Live {
             if let Some(slug) = incoming.slug.clone() {
@@ -2429,6 +2443,7 @@ impl App {
         let page = self.page();
         page.set_dvr_available(false);
         page.set_rewound(false);
+        page.set_silence_visible(false);
         page.seek.adjustment().set_upper(1.0);
         page.seek.set_value(0.0);
         page.seek.adjustment().set_value(0.0);
@@ -2515,6 +2530,10 @@ impl App {
         if media.kind == MediaKind::Live && self.dvr.borrow().is_some() {
             self.page().set_dvr_available(true);
         }
+        // Re-sync silence-skipping visibility with the current mode. In a
+        // rewound stream `dvr_active` is restored above; `update_silence_state`
+        // recomputes allowed + visibility without changing the saved preference.
+        self.update_silence_state();
         self.window.set_title(Some(&format!(
             "{} — Kick Lite",
             fmt::shorten(&media.title, 48)
@@ -2555,6 +2574,7 @@ impl App {
         page.set_rewound(false);
         page.speed_btn.set_label("1x");
         page.player.set_speed(1.0);
+        self.update_silence_state();
         page.page
             .insert_before(&self.stack_overlay, None::<&gtk::Widget>);
     }
@@ -2625,10 +2645,14 @@ impl App {
         // existing resume_pending + tick seek mechanism.
         self.resume_pending.set(Some(target));
         self.page().pending_seek.set(None);
-        self.player.set_silence_allowed(false);
+        // Silence skipping is meaningful in timeshift (rewound recording) just
+        // like in a replay. It is NOT forced off; the user's `skip_silence`
+        // preference is preserved and `set_silence_allowed` restores it.
+        self.player.set_silence_allowed(true);
         self.player.set_speed(1.0);
         self.page().speed_btn.set_label("1x");
         self.page().set_rewound(true);
+        self.page().set_silence_visible(true);
         self.page().spinner.start();
         self.page()
             .show_status(self.text("Geri sarılıyor…", "Rewinding…"));
@@ -2653,6 +2677,16 @@ impl App {
         if let Err(err) = self.player.load(&media.url, Some(target)) {
             self.toast(&format!("{err:#}"));
         }
+        // Rebuild the silence chain with the current threshold and clear any
+        // analysis window; skipping then applies once `skip_silence` is on.
+        self.reset_auto_silence();
+        let cfg = self.cfg.borrow().clone();
+        if let Err(err) = self
+            .player
+            .apply_silence_filter(self.effective_silence_db(), cfg.silence_duration)
+        {
+            eprintln!("Could not apply silence threshold: {err}");
+        }
     }
 
     /// Returns from the DVR recording to the low-latency live stream.
@@ -2674,7 +2708,12 @@ impl App {
         let page = self.page();
         page.pending_seek.set(None);
         page.last_user_change.set(None);
+        // Silence skipping only applies to replays / timeshift. At the live
+        // edge it is off and hidden; the user's `skip_silence` preference is
+        // NOT cleared and takes effect again on the next timeshift.
         self.player.set_silence_allowed(false);
+        page.set_silence_visible(false);
+        self.reset_auto_silence();
         self.player.set_speed(2.0);
         page.speed_btn.set_label("2x");
         page.set_rewound(false);
@@ -2824,6 +2863,20 @@ impl App {
         }
     }
 
+    /// Silence skipping is allowed in replays (VODs) and in rewound live
+    /// streams (timeshift), not at the live edge. Recomputes `silence_allowed`
+    /// and button visibility without touching the saved `skip_silence`
+    /// preference, and re-applies the filter state. Safe to call any time.
+    pub fn update_silence_state(&self) {
+        let allowed = self
+            .current_media
+            .borrow()
+            .as_ref()
+            .is_some_and(|media| silence_allowed_for(media.kind, self.dvr_active.get()));
+        self.player.set_silence_allowed(allowed);
+        self.page().set_silence_visible(allowed);
+    }
+
     /// Drops the analysis window; called when the media or the mode changes.
     fn reset_auto_silence(&self) {
         self.auto_levels.borrow_mut().clear();
@@ -2864,11 +2917,13 @@ impl App {
         if self.stack.visible_child_name().as_deref() != Some("player") {
             return;
         }
+        // Automatic threshold learning runs for replays (VODs) and rewound
+        // live streams (timeshift); not for live-edge live playback.
         if self
             .current_media
             .borrow()
             .as_ref()
-            .is_some_and(|m| m.kind != MediaKind::Vod)
+            .is_some_and(|m| !silence_allowed_for(m.kind, self.dvr_active.get()))
         {
             return;
         }
@@ -3443,7 +3498,7 @@ pub fn vod_subtitle(vod: &api::Vod) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::auto_threshold;
+    use super::{auto_threshold, silence_allowed_for, MediaKind};
 
     #[test]
     fn needs_enough_audio_samples() {
@@ -3478,5 +3533,15 @@ mod tests {
         levels.extend(vec![0.0; 50]);
         let db = auto_threshold(&levels).unwrap();
         assert!((-70..=-20).contains(&db));
+    }
+
+    #[test]
+    fn silence_allowed_for_timeshift_and_vod_only() {
+        // VOD always allows skipping silence.
+        assert!(silence_allowed_for(MediaKind::Vod, false));
+        assert!(silence_allowed_for(MediaKind::Vod, true));
+        // Live at the edge: never. Rewound live (timeshift, dvr_active): yes.
+        assert!(!silence_allowed_for(MediaKind::Live, false));
+        assert!(silence_allowed_for(MediaKind::Live, true));
     }
 }
