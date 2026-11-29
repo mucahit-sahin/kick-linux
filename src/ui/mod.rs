@@ -82,6 +82,23 @@ pub struct Media {
     /// Set when playing an offline download; the position is stored on the
     /// DownloadItem instead of the online resume list.
     pub download_id: Option<String>,
+    /// Local DVR proxy for this stream's ongoing recording, when available.
+    /// Lifetime is tied to this `Media` (`Arc` shared with the page/player and
+    /// copied on move; proxy shuts down when the last holder drops it).
+    pub dvr: Option<std::sync::Arc<dvr::DvrProxy>>,
+}
+
+impl Media {
+    /// Rewound live stream played from its DVR proxy.
+    pub fn is_rewound(&self) -> bool {
+        rewound_url(self.dvr.is_some(), &self.url, &self.master)
+    }
+}
+
+/// Pure rewound check. A stream is rewound iff a DVR proxy is attached and the
+/// played URL differs from the live master.
+pub(crate) fn rewound_url(dvr_present: bool, url: &str, master: &str) -> bool {
+    dvr_present && url != master
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,9 +184,6 @@ pub struct App {
     load_started: Cell<Option<Instant>>,
     resume_pending: Cell<Option<f64>>,
     live_catch_up: Cell<bool>,
-    /// Local proxy for the live stream's ongoing recording, when Kick has one.
-    /// Present means the live timeline can be rewound.
-    dvr: RefCell<Option<std::sync::Arc<dvr::DvrProxy>>>,
     /// Whether the focused live stream is currently played from the recording
     /// (timeshift) instead of the low-latency live URL.
     dvr_active: Cell<bool>,
@@ -482,7 +496,6 @@ impl App {
             load_started: Cell::new(None),
             resume_pending: Cell::new(None),
             live_catch_up: Cell::new(false),
-            dvr: RefCell::new(None),
             dvr_active: Cell::new(false),
             dvr_progressed: Cell::new(false),
             active_downloads: RefCell::new(HashMap::new()),
@@ -527,6 +540,12 @@ impl App {
     }
 
     /// The page currently shown in the full player slot.
+    /// The focused stream's DVR proxy, if any. Proxy lifetime is tied to its
+    /// `Media`; cloning the `Arc` keeps it alive across mini/full swaps.
+    pub fn dvr(&self) -> Option<std::sync::Arc<dvr::DvrProxy>> {
+        self.current_media.borrow().as_ref().and_then(|m| m.dvr.clone())
+    }
+
     fn page(&self) -> Rc<player::PlayerPage> {
         self.player_page.borrow().clone()
     }
@@ -1053,18 +1072,13 @@ impl App {
                         return glib::Propagation::Stop;
                     }
                     // Live streams with an ongoing recording can be rewound too.
-                    if kind == Some(MediaKind::Live) && a.dvr.borrow().is_some() {
+                    if kind == Some(MediaKind::Live) && a.dvr().is_some() {
                         if a.dvr_active.get() {
                             a.player.clear_silence();
                             a.player
                                 .seek_relative(if keyval == Key::Left { -10.0 } else { 10.0 });
                         } else if keyval == Key::Left {
-                            let length = a
-                                .dvr
-                                .borrow()
-                                .as_ref()
-                                .map(|proxy| proxy.elapsed_secs())
-                                .unwrap_or(0.0);
+                            let length = a.dvr().map(|proxy| proxy.elapsed_secs()).unwrap_or(0.0);
                             a.enter_timeshift((length - 10.0).max(0.0));
                         }
                         a.poke_controls();
@@ -1764,6 +1778,7 @@ impl App {
             duration: item.duration,
             start: item.position,
             download_id: Some(item.id.clone()),
+        dvr: None,
         };
         self.play_media(media, "downloads");
     }
@@ -1830,6 +1845,7 @@ impl App {
                                 duration: None,
                                 start: 0.0,
                                 download_id: None,
+                                dvr: None,
                             };
                             a.play_media(media, "channel");
                         }
@@ -1879,6 +1895,7 @@ impl App {
             duration: vod.duration_secs(),
             start,
             download_id: None,
+        dvr: None,
         };
         self.play_media(media, "channel");
     }
@@ -1894,6 +1911,7 @@ impl App {
             duration: video.duration,
             start: video.position,
             download_id: None,
+        dvr: None,
         };
         self.play_media(media, "home");
     }
@@ -1907,10 +1925,9 @@ impl App {
         self.load_started.set(Some(Instant::now()));
         self.resume_pending
             .set((media.kind == MediaKind::Vod && media.start > 0.5).then_some(media.start));
-        let catch_up = media.kind == MediaKind::Live;
+        let catch_up = media.kind == MediaKind::Live && !media.is_rewound();
         self.live_catch_up.set(catch_up);
-        self.dvr.replace(None);
-        self.dvr_active.set(false);
+        self.dvr_active.set(media.is_rewound());
         self.player
             .set_silence_allowed(media.kind == MediaKind::Vod);
         self.player.set_speed(if catch_up { 2.0 } else { 1.0 });
@@ -1985,7 +2002,7 @@ impl App {
     /// it exists, starts the local DVR proxy. Retries briefly because the
     /// recording entry can appear a little after the stream itself.
     fn detect_dvr(self: &Rc<Self>, slug: String, seq: u64) {
-        if self.dvr.borrow().is_some() {
+        if self.dvr().is_some() {
             return;
         }
         let a = self.clone();
@@ -2012,7 +2029,7 @@ impl App {
                 let still_live = a.current_media.borrow().as_ref().is_some_and(|media| {
                     media.kind == MediaKind::Live && media.slug.as_deref() == Some(slug.as_str())
                 });
-                if !still_live || a.dvr.borrow().is_some() {
+                if !still_live || a.dvr().is_some() {
                     return;
                 }
                 let Some(url) = recording.url().map(str::to_string) else {
@@ -2030,12 +2047,23 @@ impl App {
                             media.kind == MediaKind::Live
                                 && media.slug.as_deref() == Some(slug.as_str())
                         });
-                        if !still_live || a.dvr.borrow().is_some() {
+                        if !still_live || a.dvr().is_some() {
                             return;
                         }
                         match result {
                             Ok(proxy) => {
-                                a.dvr.replace(Some(proxy));
+                                // Attach the proxy to this stream's `Media`.
+                                // It is `Arc`, so it moves with media across
+                                // mini/full swaps and drops with the last holder.
+                                // Drop the RefMut before `replace`: a temporary
+                                // in `if let`'s scrutinee lives until the end of
+                                // the block, which would panic as "already
+                                // borrowed" on the next line.
+                                let current = a.current_media.borrow_mut().take();
+                                if let Some(mut media) = current {
+                                    media.dvr = Some(proxy);
+                                    a.current_media.replace(Some(media));
+                                }
                                 a.page().set_dvr_available(true);
                             }
                             Err(err) => {
@@ -2080,6 +2108,7 @@ impl App {
                             duration: None,
                             start: 0.0,
                             download_id: None,
+                            dvr: None,
                         });
                     }
                     None => a.toast(
@@ -2257,18 +2286,18 @@ impl App {
             return;
         };
         let incoming = mini.media.borrow().clone();
+        // Rewound state BEFORE any swap. The DVR proxy is `Arc`, moving with
+        // `Media`; nothing is forced to live.
+        let incoming_rewound = incoming.is_rewound();
+        let outgoing_rewound = self.dvr_active.get();
 
         // Nothing full-screen to trade with: just open this stream normally.
+        // Preserve proxy: `incoming` keeps its `dvr`; close_multi drops only
+        // the mini's own handle, our cloned `incoming` still holds the `Arc`.
         if self.current_media.borrow().is_none() {
             self.close_multi(mini.id);
             self.play_media(incoming, "home");
             return;
-        }
-
-        // A rewound live stream cannot move to a mini tile (its local proxy
-        // belongs to the focused slot), so return it to the live edge first.
-        if self.dvr_active.get() {
-            self.go_live();
         }
 
         self.save_current_position();
@@ -2301,21 +2330,16 @@ impl App {
             .insert_after(&self.stack_overlay, Some(&self.stack));
 
         focused.set_controls_visible(false);
-        // Clear any status overlay started by the `go_live()` above before the
-        // page becomes a mini tile; `tick()` won't hide it outside the player page.
         focused.hide_status();
+        focused.spinner.stop();
         focused
             .hide_generation
             .set(focused.hide_generation.get() + 1);
         focused.set_mini_click_enabled(true);
         focused.mini_close.set_visible(true);
-        focused.set_dvr_available(false);
-        focused.set_rewound(false);
-        // A stream returned to live before demotion must not inherit 2x catch-up.
-        self.live_catch_up.set(false);
-        focused.player.set_speed(1.0);
-        focused.speed_btn.set_label("1x");
-        focused.set_silence_visible(false);
+        // Demoted page: keep DVR state; hidden controls don't drop the proxy.
+        focused.set_dvr_available(focused.dvr_available());
+        focused.set_rewound(outgoing_rewound);
         target.set_controls_visible(true);
         target.set_mini_click_enabled(false);
         target.mini_close.set_visible(false);
@@ -2336,14 +2360,15 @@ impl App {
         self.load_started.set(None);
         self.resume_pending.set(None);
         self.live_catch_up.set(false);
-        self.dvr.replace(None);
-        self.dvr_active.set(false);
+        // Rewound state follows the incoming stream, not the slot.
+        self.dvr_active.set(incoming_rewound);
+        self.dvr_progressed.set(false);
         self.reset_auto_silence();
         target.set_media_info(&incoming);
-        target.set_dvr_available(false);
-        target.set_rewound(false);
+        target.set_dvr_available(incoming.dvr.is_some() && incoming.kind == MediaKind::Live);
+        target.set_rewound(incoming_rewound);
         target.hide_status();
-        target.speed_btn.set_label("1x");
+        target.spinner.stop();
         target
             .quality_btn
             .set_sensitive(incoming.download_id.is_none());
@@ -2362,8 +2387,9 @@ impl App {
             self.page().set_variants(self, &[]);
         }
         self.update_silence_state();
-        // The promoted stream may have its own ongoing recording.
-        if incoming.kind == MediaKind::Live {
+        // The promoted stream may have its own ongoing recording; skip if its
+        // proxy is already attached (rewound stream coming back from a mini).
+        if incoming.kind == MediaKind::Live && !incoming_rewound {
             if let Some(slug) = incoming.slug.clone() {
                 self.detect_dvr(slug, seq);
             }
@@ -2443,9 +2469,7 @@ impl App {
         media.url = match url {
             Some(url) => url,
             None if media.kind == MediaKind::Live && self.dvr_active.get() => self
-                .dvr
-                .borrow()
-                .as_ref()
+                .dvr()
                 .map(|proxy| proxy.master_url())
                 .unwrap_or_else(|| media.master.clone()),
             None => media.master.clone(),
@@ -2473,7 +2497,6 @@ impl App {
         self.player.stop();
         self.resume_pending.set(None);
         self.live_catch_up.set(false);
-        self.dvr.replace(None);
         self.dvr_active.set(false);
         self.current_media.replace(None);
         // Clear any live-DVR timeline state so the next stream starts clean
@@ -2561,16 +2584,16 @@ impl App {
         self.show_full_player();
         self.stack.set_visible_child_name("player");
         self.page().set_controls_visible(true);
-        // Restore the live-DVR timeline when returning from a mini tile. The
-        // proxy is still alive (`self.dvr`); a mini tile only hid the seek bar.
-        // `dvr_active` is false (mini demotion returned to live), so this just
-        // shows the timeline at the live edge. `promote_page` is unaffected.
-        if media.kind == MediaKind::Live && self.dvr.borrow().is_some() {
+        // Restore live-DVR timeline + rewound state from `self.dvr()` and
+        // `dvr_active`. The proxy belongs to this stream's `Media`, not the
+        // focused slot; a rewound mini returns to the full player still
+        // rewound (it was never forced to live). LIVE still goes to live.
+        let has_dvr = media.kind == MediaKind::Live && self.dvr().is_some();
+        let rewound = self.dvr_active.get();
+        if has_dvr {
             self.page().set_dvr_available(true);
         }
-        // Re-sync silence-skipping visibility with the current mode. In a
-        // rewound stream `dvr_active` is restored above; `update_silence_state`
-        // recomputes allowed + visibility without changing the saved preference.
+        self.page().set_rewound(rewound);
         self.update_silence_state();
         self.window.set_title(Some(&format!(
             "{} — Kick Lite",
@@ -2591,30 +2614,26 @@ impl App {
     }
 
     fn show_mini_player(self: &Rc<Self>) {
-        // A rewound live stream is played through a local DVR proxy that is
-        // tied to the focused slot. Never demote it to a mini tile while still
-        // on the proxy; return to the low-latency live edge first, and never
-        // leave a mini on the proxy after the proxy can be dropped.
-        if self.dvr_active.get() {
-            self.go_live();
-            // Going to live restores 2x catch-up for the full player; a mini
-            // tile must not inherit it.
-            self.live_catch_up.set(false);
-            self.player.set_speed(1.0);
-        }
+        // Demoting to a mini tile does NOT force a rewound live stream back to
+        // live. The DVR proxy belongs to this stream's `Media`, not the focused
+        // slot, so it stays alive and moves with the tile. `dvr_active`,
+        // `dvr_progressed`, `live_catch_up`, speed and silence are unchanged.
         let page = self.page();
+        let rewound = self.dvr_active.get();
+        let has_dvr = self.dvr().is_some();
         let index = self.mini_players.borrow().len();
         Self::set_mini_layout(&page.page, index);
         page.set_mini_click_enabled(true);
         page.mini_close.set_visible(true);
         page.set_controls_visible(false);
-        // `go_live()` above may have left a "returning to live" spinner/status
-        // on this page; the mini tile must not inherit that overlay.
+        // No "returning to live"/loading overlay on a mini tile; just clear it.
         page.hide_status();
-        page.set_dvr_available(false);
-        page.set_rewound(false);
-        page.speed_btn.set_label("1x");
-        page.player.set_speed(1.0);
+        page.spinner.stop();
+        page.hide_generation.set(page.hide_generation.get() + 1);
+        // Timeline metadata is kept (hidden with controls); rewound state shown.
+        page.set_dvr_available(has_dvr);
+        page.set_rewound(rewound);
+        // Silence is recomputed; `dvr_active=true` keeps it allowed.
         self.update_silence_state();
         page.page
             .insert_before(&self.stack_overlay, None::<&gtk::Widget>);
@@ -2668,7 +2687,7 @@ impl App {
     /// Starts playing the live stream from its ongoing recording, at `target`
     /// seconds from the beginning of the stream.
     fn enter_timeshift(self: &Rc<Self>, target: f64) {
-        let Some(proxy) = self.dvr.borrow().clone() else {
+        let Some(proxy) = self.dvr() else {
             return;
         };
         let Some(mut media) = self.current_media.borrow().clone() else {
@@ -2679,6 +2698,8 @@ impl App {
         }
         let target = target.max(0.0);
         media.url = proxy.master_url();
+        // The proxy belongs to this stream's `Media`, not the focused slot.
+        media.dvr = Some(proxy.clone());
         self.current_media.replace(Some(media.clone()));
         self.dvr_active.set(true);
         self.dvr_progressed.set(false);
@@ -2930,6 +2951,7 @@ impl App {
                                     duration: vod.duration_secs(),
                                     start,
                                     download_id: None,
+                                    dvr: None,
                                 };
                                 a.play_media(media, "home");
                             }
@@ -3260,7 +3282,7 @@ impl App {
 
         if live {
             let timeshift = self.dvr_active.get();
-            let dvr = self.dvr.borrow().clone();
+            let dvr = self.dvr();
             if let Some(proxy) = dvr.as_ref() {
                 let estimate = proxy.elapsed_secs();
                 if !timeshift {
@@ -3615,7 +3637,7 @@ pub fn vod_subtitle(vod: &api::Vod) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_threshold, silence_allowed_for, timeshift_reached_live_edge, MediaKind};
+    use super::{auto_threshold, rewound_url, silence_allowed_for, timeshift_reached_live_edge, MediaKind};
 
     #[test]
     fn needs_enough_audio_samples() {
@@ -3672,6 +3694,13 @@ mod tests {
         assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(f64::NAN), Some(10.0), 1.5));
         // duration shorter than epsilon can't trigger
         assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(1.0), Some(1.0), 1.5));
+    }
+
+    #[test]
+    fn rewound_url_requires_proxy_and_different_url() {
+        assert!(!rewound_url(false, "http://127.0.0.1/x/master.m3u8", "https://x/live"));
+        assert!(!rewound_url(true, "https://x/live", "https://x/live"));
+        assert!(rewound_url(true, "http://127.0.0.1/x/master.m3u8", "https://x/live"));
     }
 
     #[test]

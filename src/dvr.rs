@@ -41,6 +41,7 @@ const M3U8: &str = "application/vnd.apple.mpegurl";
 const TEXT: &str = "text/plain; charset=utf-8";
 
 /// Loopback proxy for one live recording.
+#[derive(Debug)]
 pub struct DvrProxy {
     addr: SocketAddr,
     /// Directory that contains the recording's `master.m3u8`.
@@ -643,6 +644,29 @@ mod tests {
         assert!(!served_media.contains("#EXT-X-ENDLIST"));
         assert!(served_media.contains("/abc/media/hls/480p30/0.ts"));
         assert!(served_media.starts_with("#EXTM3U"));
+
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    // Proxy lifetime: shared `Arc`. Two holders; dropping one keeps serving;
+    // dropping the last closes the listener.
+    #[test]
+    fn proxy_lives_with_arc_holders() {
+        let (master, stop) = mock_origin();
+        let proxy = DvrProxy::start(&master, fmt::now_epoch()).unwrap();
+        let proxy_addr = proxy.addr;
+        let second = proxy.clone(); // e.g. `Media.dvr` + a page/player clone
+
+        drop(proxy); // one holder dropped
+        // still served by the remaining holder
+        let served = http_get(&second.master_url());
+        assert!(served.starts_with("#EXTM3U"));
+
+        drop(second); // last holder dropped -> proxy dropped
+        // give the accept thread a moment to observe `stop` and close
+        std::thread::sleep(Duration::from_millis(200));
+        // listener is closed; connecting fails
+        assert!(std::net::TcpStream::connect(proxy_addr).is_err());
 
         stop.store(true, Ordering::Relaxed);
     }

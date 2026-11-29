@@ -757,6 +757,11 @@ impl PlayerPage {
         }));
     }
 
+    /// Whether the live DVR timeline is currently enabled.
+    pub fn dvr_available(&self) -> bool {
+        self.dvr_available.get()
+    }
+
     /// Shows/hides the silence-skipping controls. Visible in replays (VODs) and
     /// in rewound live streams (timeshift); hidden at the live edge.
     pub fn set_silence_visible(&self, visible: bool) {
