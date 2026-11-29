@@ -60,6 +60,10 @@ pub struct PlayerPage {
     pub controls_visible: Cell<bool>,
     pub paused_icon: Cell<bool>,
     pub english: Cell<bool>,
+    /// Live DVR timeline is shown (seek bar instead of the plain live layout).
+    dvr_available: Cell<bool>,
+    /// The live stream is currently being played from the DVR recording.
+    rewound: Cell<bool>,
 }
 
 impl PlayerPage {
@@ -325,6 +329,8 @@ impl PlayerPage {
             // sync during playback actually swaps it to the pause icon.
             paused_icon: Cell::new(true),
             english: Cell::new(false),
+            dvr_available: Cell::new(false),
+            rewound: Cell::new(false),
         }
     }
 
@@ -463,7 +469,7 @@ impl PlayerPage {
             let a = app.clone();
             let click = gtk::GestureClick::new();
             click.set_button(1);
-            click.connect_pressed(move |_, _, _, _| a.start_live_catch_up());
+            click.connect_pressed(move |_, _, _, _| a.on_live_badge());
             self.live_badge.add_controller(click);
         }
 
@@ -480,16 +486,17 @@ impl PlayerPage {
         {
             let a = app.clone();
             let weak = weak_page.clone();
-            self.seek.connect_change_value(move |_scale, _scroll, value| {
-                if a.current_media.borrow().is_some() {
-                    pending_seek.set(Some(value));
-                    last_user_change.set(Some(Instant::now()));
-                    if let Some(page) = weak.upgrade() {
-                        page.pos.set_text(&fmt::duration(value));
+            self.seek
+                .connect_change_value(move |_scale, _scroll, value| {
+                    if a.current_media.borrow().is_some() {
+                        pending_seek.set(Some(value));
+                        last_user_change.set(Some(Instant::now()));
+                        if let Some(page) = weak.upgrade() {
+                            page.pos.set_text(&fmt::duration(value));
+                        }
                     }
-                }
-                glib::Propagation::Proceed
-            });
+                    glib::Propagation::Proceed
+                });
         }
         {
             let a = app.clone();
@@ -516,7 +523,11 @@ impl PlayerPage {
                 let en = a.is_english();
                 if let Some(page) = weak.upgrade() {
                     page.vol_btn.set_tooltip_text(Some(if muted {
-                        if en { "Unmute (M)" } else { "Sesi aç (M)" }
+                        if en {
+                            "Unmute (M)"
+                        } else {
+                            "Sesi aç (M)"
+                        }
                     } else if en {
                         "Mute / unmute (M)"
                     } else {
@@ -545,14 +556,13 @@ impl PlayerPage {
         // Do not hide controls while the quality menu is open.
         {
             let a = app.clone();
-            self.quality_popover
-                .connect_visible_notify(move |popover| {
-                    if popover.is_visible() {
-                        a.cancel_hide_controls();
-                    } else {
-                        a.schedule_hide_controls();
-                    }
-                });
+            self.quality_popover.connect_visible_notify(move |popover| {
+                if popover.is_visible() {
+                    a.cancel_hide_controls();
+                } else {
+                    a.schedule_hide_controls();
+                }
+            });
         }
 
         // Silence skipping: the on/off state is stored in settings.
@@ -575,7 +585,8 @@ impl PlayerPage {
         // reached directly while watching a replay.
         {
             let a = app.clone();
-            self.silence_btn.connect_clicked(move |_| a.show_silence_settings());
+            self.silence_btn
+                .connect_clicked(move |_| a.show_silence_settings());
         }
 
         // Initial volume settings
@@ -600,33 +611,172 @@ impl PlayerPage {
 
     pub fn set_language(&self, english: bool) {
         self.english.set(english);
-        self.back.set_tooltip_text(Some(if english { "Back (Esc)" } else { "Geri (Esc)" }));
-        self.play.set_tooltip_text(Some(if english { "Play / Pause (Space)" } else { "Oynat / Duraklat (Boşluk)" }));
-        self.live_badge.set_text(if english { "LIVE" } else { "CANLI" });
-        self.live_badge.set_tooltip_text(Some(if english { "Reduce latency by playing at 2x" } else { "Gecikmeyi azaltmak için 2x hızda oynat" }));
-        self.seek.set_tooltip_text(Some(if english { "Playback position" } else { "Yayın konumu" }));
-        self.vol_btn.set_tooltip_text(Some(if english { "Mute / unmute (M)" } else { "Sesi aç / kapat (M)" }));
-        self.volume.set_tooltip_text(Some(if english { "Volume" } else { "Ses düzeyi" }));
-        self.quality_btn.set_tooltip_text(Some(if english { "Stream quality" } else { "Yayın kalitesi" }));
-        self.speed_btn.set_tooltip_text(Some(if english { "Playback speed" } else { "Oynatma hızı" }));
-        self.skip_silence.set_label(if english { "Skip silence" } else { "Sessiz atla" });
-        self.skip_silence.set_tooltip_text(Some(if english { "Skip silent parts in replays" } else { "Yayın tekrarlarında sessiz kısımları atla" }));
-        self.silence_btn.set_tooltip_text(Some(if english { "Silence settings" } else { "Sessizlik ayarları" }));
-        self.fs.set_tooltip_text(Some(if english { "Fullscreen (F)" } else { "Tam ekran (F)" }));
-        self.mini_close.set_tooltip_text(Some(if english { "Close stream / video" } else { "Yayını / videoyu kapat" }));
-        self.quality_btn.set_label(if english { "Quality" } else { "Kalite" });
-        self.speed_btn.set_label(if english { "Speed" } else { "Hız" });
+        self.back
+            .set_tooltip_text(Some(if english { "Back (Esc)" } else { "Geri (Esc)" }));
+        self.play.set_tooltip_text(Some(if english {
+            "Play / Pause (Space)"
+        } else {
+            "Oynat / Duraklat (Boşluk)"
+        }));
+        self.live_badge
+            .set_text(if english { "LIVE" } else { "CANLI" });
+        self.live_badge.set_tooltip_text(Some(if english {
+            "Reduce latency by playing at 2x"
+        } else {
+            "Gecikmeyi azaltmak için 2x hızda oynat"
+        }));
+        self.seek
+            .set_tooltip_text(Some(if self.dvr_available.get() {
+                if english {
+                    "Live timeline — drag to rewind"
+                } else {
+                    "Canlı zaman çizelgesi — geri sarmak için sürükle"
+                }
+            } else if english {
+                "Playback position"
+            } else {
+                "Yayın konumu"
+            }));
+        self.set_rewound(self.rewound.get());
+        self.vol_btn.set_tooltip_text(Some(if english {
+            "Mute / unmute (M)"
+        } else {
+            "Sesi aç / kapat (M)"
+        }));
+        self.volume
+            .set_tooltip_text(Some(if english { "Volume" } else { "Ses düzeyi" }));
+        self.quality_btn.set_tooltip_text(Some(if english {
+            "Stream quality"
+        } else {
+            "Yayın kalitesi"
+        }));
+        self.speed_btn.set_tooltip_text(Some(if english {
+            "Playback speed"
+        } else {
+            "Oynatma hızı"
+        }));
+        self.skip_silence.set_label(if english {
+            "Skip silence"
+        } else {
+            "Sessiz atla"
+        });
+        self.skip_silence.set_tooltip_text(Some(if english {
+            "Skip silent parts in replays"
+        } else {
+            "Yayın tekrarlarında sessiz kısımları atla"
+        }));
+        self.silence_btn.set_tooltip_text(Some(if english {
+            "Silence settings"
+        } else {
+            "Sessizlik ayarları"
+        }));
+        self.fs.set_tooltip_text(Some(if english {
+            "Fullscreen (F)"
+        } else {
+            "Tam ekran (F)"
+        }));
+        self.mini_close.set_tooltip_text(Some(if english {
+            "Close stream / video"
+        } else {
+            "Yayını / videoyu kapat"
+        }));
+        self.quality_btn
+            .set_label(if english { "Quality" } else { "Kalite" });
+        self.speed_btn
+            .set_label(if english { "Speed" } else { "Hız" });
         if self.status_label.is_visible() {
             let status = self.status_label.text();
             let translated = match status.as_str() {
-                "Canlı yayına bağlanılıyor…" => if english { "Connecting to live stream…" } else { "Canlı yayına bağlanılıyor…" },
-                "Yayın yükleniyor…" => if english { "Loading video…" } else { "Yayın yükleniyor…" },
-                "Yayın açılamadı" => if english { "Could not open stream" } else { "Yayın açılamadı" },
-                "Kalite değiştiriliyor…" => if english { "Changing quality…" } else { "Kalite değiştiriliyor…" },
+                "Canlı yayına bağlanılıyor…" => {
+                    if english {
+                        "Connecting to live stream…"
+                    } else {
+                        "Canlı yayına bağlanılıyor…"
+                    }
+                }
+                "Yayın yükleniyor…" => {
+                    if english {
+                        "Loading video…"
+                    } else {
+                        "Yayın yükleniyor…"
+                    }
+                }
+                "Yayın açılamadı" => {
+                    if english {
+                        "Could not open stream"
+                    } else {
+                        "Yayın açılamadı"
+                    }
+                }
+                "Kalite değiştiriliyor…" => {
+                    if english {
+                        "Changing quality…"
+                    } else {
+                        "Kalite değiştiriliyor…"
+                    }
+                }
                 _ => return,
             };
             self.status_label.set_text(translated);
         }
+    }
+
+    /// Shows the live timeline (seek bar) once the ongoing recording has been
+    /// detected. Without it the live player keeps the plain layout.
+    pub fn set_dvr_available(&self, available: bool) {
+        self.dvr_available.set(available);
+        // VOD pages always have a seek bar; only the live layout is toggled.
+        // `get_visible` is the widget's own flag: the page may not be mapped
+        // yet when the recording is detected.
+        if !self.live_badge.get_visible() {
+            return;
+        }
+        self.seek_box.set_visible(available);
+        self.live_controls_spacer.set_visible(!available);
+        self.seek.set_sensitive(available);
+        if !available {
+            // Proxy dropped / DVR no longer active: clear stale timeline state.
+            self.seek.adjustment().set_upper(1.0);
+            self.seek.set_value(0.0);
+            self.seek.adjustment().set_value(0.0);
+            self.pending_seek.set(None);
+            self.last_user_change.set(None);
+            self.pos.set_text("0:00");
+            self.dur.set_text("");
+        }
+        self.seek.set_tooltip_text(Some(if available {
+            if self.english.get() {
+                "Live timeline — drag to rewind"
+            } else {
+                "Canlı zaman çizelgesi — geri sarmak için sürükle"
+            }
+        } else if self.english.get() {
+            "Playback position"
+        } else {
+            "Yayın konumu"
+        }));
+    }
+
+    /// Marks the player as rewound: the LIVE badge turns into a "go to live"
+    /// button until playback returns to the live edge.
+    pub fn set_rewound(&self, rewound: bool) {
+        self.rewound.set(rewound);
+        if rewound {
+            self.live_badge.add_css_class("live-badge-rewound");
+        } else {
+            self.live_badge.remove_css_class("live-badge-rewound");
+        }
+        self.live_badge.set_tooltip_text(Some(if rewound {
+            if self.english.get() {
+                "Return to live"
+            } else {
+                "Canlıya dön"
+            }
+        } else if self.english.get() {
+            "Reduce latency by playing at 2x"
+        } else {
+            "Gecikmeyi azaltmak için 2x hızda oynat"
+        }));
     }
 
     /// Updates the metadata shown in the player without starting a loading
@@ -637,9 +787,20 @@ impl PlayerPage {
         self.subtitle.set_visible(!media.subtitle.is_empty());
         let live = media.kind == MediaKind::Live;
         self.live_badge.set_visible(live);
-        self.seek_box.set_visible(!live);
-        self.live_controls_spacer.set_visible(live);
-        self.seek.set_sensitive(!live);
+        self.set_rewound(false);
+        if live {
+            // Start hidden; `set_dvr_available` reveals the timeline once the
+            // ongoing recording has been detected.
+            self.dvr_available.set(false);
+            self.seek_box.set_visible(false);
+            self.live_controls_spacer.set_visible(true);
+            self.seek.set_sensitive(false);
+        } else {
+            self.dvr_available.set(false);
+            self.seek_box.set_visible(true);
+            self.live_controls_spacer.set_visible(false);
+            self.seek.set_sensitive(true);
+        }
         // Silence skipping only makes sense in replays (VODs).
         self.skip_silence.set_visible(!live);
         self.silence_btn.set_visible(!live);
@@ -650,7 +811,11 @@ impl PlayerPage {
         self.seek.adjustment().set_upper(upper);
         self.seek.set_value(0.0);
         self.pending_seek.set(None);
-        self.quality_btn.set_label(if self.english.get() { "Quality" } else { "Kalite" });
+        self.quality_btn.set_label(if self.english.get() {
+            "Quality"
+        } else {
+            "Kalite"
+        });
         clear_container(&self.quality_box);
     }
 
@@ -658,8 +823,16 @@ impl PlayerPage {
         self.set_media_info(media);
         self.spinner.start();
         self.show_status(if media.kind == MediaKind::Live {
-            if self.english.get() { "Connecting to live stream…" } else { "Canlı yayına bağlanılıyor…" }
-        } else if self.english.get() { "Loading video…" } else { "Yayın yükleniyor…" });
+            if self.english.get() {
+                "Connecting to live stream…"
+            } else {
+                "Canlı yayına bağlanılıyor…"
+            }
+        } else if self.english.get() {
+            "Loading video…"
+        } else {
+            "Yayın yükleniyor…"
+        });
     }
 
     pub fn set_mini_click_enabled(&self, enabled: bool) {
@@ -732,7 +905,11 @@ impl PlayerPage {
     pub fn set_speed_options(&self, player: &mpv::SharedPlayer) {
         clear_container(&self.speed_box);
         for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
-            let label = if speed == 1.0 { "1x".to_string() } else { format!("{speed}x") };
+            let label = if speed == 1.0 {
+                "1x".to_string()
+            } else {
+                format!("{speed}x")
+            };
             let button = gtk::Button::with_label(&label);
             button.set_has_frame(false);
             button.set_halign(gtk::Align::Fill);
@@ -760,7 +937,11 @@ impl PlayerPage {
         } else {
             "media-playback-pause-symbolic"
         });
-        self.play.set_tooltip_text(Some(if paused { "Play (Space)" } else { "Pause (Space)" }));
+        self.play.set_tooltip_text(Some(if paused {
+            "Play (Space)"
+        } else {
+            "Pause (Space)"
+        }));
     }
 
     pub fn show_status(&self, text: &str) {

@@ -82,10 +82,28 @@ pub fn relative_time_lang(stamp: &str, english: bool) -> String {
             }
             match diff {
                 0..=59 => if english { "just now" } else { "az önce" }.to_string(),
-                60..=3599 => if english { format!("{} minutes ago", diff / 60) } else { format!("{} dakika önce", diff / 60) },
-                3600..=86_399 => if english { format!("{} hours ago", diff / 3600) } else { format!("{} saat önce", diff / 3600) },
+                60..=3599 => {
+                    if english {
+                        format!("{} minutes ago", diff / 60)
+                    } else {
+                        format!("{} dakika önce", diff / 60)
+                    }
+                }
+                3600..=86_399 => {
+                    if english {
+                        format!("{} hours ago", diff / 3600)
+                    } else {
+                        format!("{} saat önce", diff / 3600)
+                    }
+                }
                 86_400..=172_799 => if english { "yesterday" } else { "dün" }.to_string(),
-                172_800..=2_591_999 => if english { format!("{} days ago", diff / 86_400) } else { format!("{} gün önce", diff / 86_400) },
+                172_800..=2_591_999 => {
+                    if english {
+                        format!("{} days ago", diff / 86_400)
+                    } else {
+                        format!("{} gün önce", diff / 86_400)
+                    }
+                }
                 _ => {
                     // DD.MM.YYYY
                     let date = &stamp[..10.min(stamp.len())];
@@ -102,8 +120,16 @@ pub fn relative_time_lang(stamp: &str, english: bool) -> String {
     }
 }
 
-/// "2026-11-13 22:04:01" -> non-local (UTC) Unix time
-fn parse_utc(s: &str) -> Option<i64> {
+/// Current Unix time in seconds (UTC).
+pub(crate) fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// "2026-11-13 22:04:01" or "2026-11-13T22:04:01" -> non-local (UTC) Unix time
+pub(crate) fn parse_utc(s: &str) -> Option<i64> {
     let bytes = s.as_bytes();
     if bytes.len() < 19 {
         return None;
@@ -114,7 +140,34 @@ fn parse_utc(s: &str) -> Option<i64> {
     let h: i64 = s.get(11..13)?.parse().ok()?;
     let mi: i64 = s.get(14..16)?.parse().ok()?;
     let sec: i64 = s.get(17..19)?.parse().ok()?;
-    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec)
+    let mut epoch = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec;
+    // Honor an explicit numeric timezone offset (`+HH:MM`, `-HHMM`, ...). UTC
+    // ('Z') and a missing zone are treated as UTC; fractional seconds ignored.
+    let mut rest = s.get(19..).unwrap_or("").trim();
+    if rest.starts_with('.') {
+        let digits = rest[1..].len() - rest[1..].trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        rest = &rest[1 + digits..];
+    }
+    if !rest.is_empty() && rest != "Z" && rest != "z" {
+        // Only `+HH:MM`/`-HHMM` style offsets adjust the time. `Z`/`z` and an
+        // empty zone mean UTC; any unknown token is not treated as a (zero)
+        // offset — it leaves the base time unchanged and is not silently
+        // parsed as a numeric offset.
+        let (sign, body) = match rest.strip_prefix('+') {
+            Some(body) => (1, body),
+            None => match rest.strip_prefix('-') {
+                Some(body) => (-1, body),
+                None => return Some(epoch),
+            },
+        };
+        let digits: String = body.chars().filter(|c| c.is_ascii_digit()).collect();
+        let oh = digits.get(0..2).and_then(|x| x.parse::<i64>().ok());
+        let om = digits.get(2..4).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        if let Some(oh) = oh {
+            epoch -= sign * (oh * 3600 + om * 60);
+        }
+    }
+    Some(epoch)
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -136,6 +189,21 @@ mod tests {
         assert_eq!(human_count(12), "12");
         assert_eq!(human_count(1_234), "1.2K");
         assert_eq!(human_count(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn parses_utc_offsets() {
+        let base = parse_utc("2026-11-29 12:00:00").unwrap();
+        assert_eq!(parse_utc("2026-11-29T12:00:00Z"), Some(base));
+        assert_eq!(parse_utc("2026-11-29T12:00:00"), Some(base));
+        // 12:00 at +03:00 == 09:00 UTC
+        assert_eq!(parse_utc("2026-11-29T12:00:00+03:00"), Some(base - 3 * 3600));
+        // 12:00 at -02:30 == 14:30 UTC
+        assert_eq!(parse_utc("2026-11-29T12:00:00-02:30"), Some(base + 2 * 3600 + 30 * 60));
+        // fractional seconds + Z
+        assert_eq!(parse_utc("2026-11-29T12:00:00.123Z"), Some(base));
+        // unknown zone token is not silently parsed as a numeric offset
+        assert_eq!(parse_utc("2026-11-29T12:00:00UTC"), Some(base));
     }
 
     #[test]

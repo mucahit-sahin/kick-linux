@@ -7,6 +7,8 @@ use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::fmt;
+
 pub const UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -50,6 +52,30 @@ fn get_json<T: DeserializeOwned>(url: &str) -> Result<T> {
 
 pub(crate) fn get_text(url: &str) -> Result<String> {
     Ok(request(url)?.into_string()?)
+}
+
+/// Like `get_text`, but with an overall time bound so a hung upstream cannot
+/// stall a local proxy request. `timeout` caps connect, read and total time.
+pub(crate) fn get_text_with_timeout(url: &str, timeout: Duration) -> Result<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout(timeout)
+        .user_agent(UA)
+        .build();
+    let response = agent
+        .get(url)
+        .set("Accept", "application/json, text/plain, */*")
+        .set("Referer", "https://kick.com/")
+        .set("Origin", "https://kick.com")
+        .call()
+        .map_err(|err| match err {
+            ureq::Error::Status(404, _) => anyhow!("not found (404)"),
+            ureq::Error::Status(429, _) => anyhow!("rate limited (429)"),
+            ureq::Error::Status(code, _) => anyhow!("Kick API error (HTTP {code})"),
+            ureq::Error::Transport(t) => anyhow!("connection error: {t}"),
+        })?;
+    Ok(response.into_string()?)
 }
 
 /// Downloads the raw bytes of a URL using the same headers as the other API
@@ -188,6 +214,18 @@ impl Vod {
         self.duration.map(|ms| ms as f64 / 1000.0)
     }
 
+    /// True for the still-running recording Kick writes while a channel is
+    /// live. That recording is what Kick's own web player rewinds.
+    pub fn is_recording(&self) -> bool {
+        self.url().is_some()
+            && (self.duration == Some(0) || (self.is_live && self.duration.is_none()))
+    }
+
+    /// Unix time of `created_at` (UTC), when Kick reports it.
+    pub fn created_epoch(&self) -> Option<i64> {
+        self.created_at.as_deref().and_then(fmt::parse_utc)
+    }
+
     pub fn view_count(&self) -> u64 {
         self.views.or(self.viewer_count).unwrap_or(0)
     }
@@ -199,7 +237,8 @@ pub fn channel(slug: &str) -> Result<Channel> {
         bail!("Channel name is empty");
     }
     let url = format!("{BASE}/api/v2/channels/{slug}");
-    let mut ch: Channel = get_json(&url).with_context(|| format!("Could not get channel info: {slug}"))?;
+    let mut ch: Channel =
+        get_json(&url).with_context(|| format!("Could not get channel info: {slug}"))?;
     if ch.slug.is_empty() {
         ch.slug = slug;
     }
@@ -209,8 +248,25 @@ pub fn channel(slug: &str) -> Result<Channel> {
 pub fn vods(slug: &str) -> Result<Vec<Vod>> {
     let slug = slug.trim().trim_start_matches('@').to_lowercase();
     let url = format!("{BASE}/api/v2/channels/{slug}/videos");
-    let list: Vec<Vod> = get_json(&url).with_context(|| format!("Could not get replays: {slug}"))?;
+    let list: Vec<Vod> =
+        get_json(&url).with_context(|| format!("Could not get replays: {slug}"))?;
     Ok(list)
+}
+
+/// The ongoing recording of a live stream, if Kick has already created it.
+///
+/// Kick's web player rewinds a live stream by playing this recording instead of
+/// the low-latency live playlist. While the channel is live the entry is the
+/// newest item of the channel's VOD list and has `duration == 0`.
+pub fn ongoing_recording(slug: &str) -> Option<Vod> {
+    pick_recording(vods(slug).ok()?)
+}
+
+/// Newest ongoing recording in a VOD list. Split out for unit tests.
+fn pick_recording(list: Vec<Vod>) -> Option<Vod> {
+    list.into_iter()
+        .filter(Vod::is_recording)
+        .max_by_key(|vod| vod.created_epoch().unwrap_or(0))
 }
 
 /// Finds a single replay in the channel's VOD list (when a VOD link is pasted).
@@ -218,7 +274,8 @@ pub fn find_vod(slug: &str, video: &str) -> Result<Vod> {
     let list = vods(slug)?;
     list.into_iter()
         .find(|v| {
-            v.slug.as_deref() == Some(video) || v.id.map(|id| id.to_string()) == Some(video.to_string())
+            v.slug.as_deref() == Some(video)
+                || v.id.map(|id| id.to_string()) == Some(video.to_string())
         })
         .ok_or_else(|| anyhow!("Replay not found (the channel may have disabled VODs)"))
 }
@@ -315,7 +372,9 @@ pub fn parse_target(input: &str) -> Option<Target> {
         return None;
     }
     let lower = raw.to_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.contains("kick.com"))
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("kick.com"))
     {
         let slug = raw
             .trim_start_matches('@')
@@ -373,10 +432,7 @@ mod tests {
 
     #[test]
     fn parses_targets() {
-        assert_eq!(
-            parse_target("xqc"),
-            Some(Target::Channel("xqc".into()))
-        );
+        assert_eq!(parse_target("xqc"), Some(Target::Channel("xqc".into())));
         assert_eq!(
             parse_target("https://kick.com/xQc"),
             Some(Target::Channel("xqc".into()))
@@ -408,5 +464,42 @@ mod tests {
             resolve_url("https://a.b/c/master.m3u8", "/x/720.m3u8"),
             "https://a.b/x/720.m3u8"
         );
+    }
+
+    fn vod(id: u64, duration: Option<u64>, created: &str) -> Vod {
+        Vod {
+            id: Some(id),
+            duration,
+            created_at: Some(created.into()),
+            source: Some(format!(
+                "https://stream.kick.com/{id}/media/hls/master.m3u8"
+            )),
+            ..Vod::default()
+        }
+    }
+
+    #[test]
+    fn recognises_the_ongoing_recording() {
+        assert!(vod(1, Some(0), "2026-11-29 12:00:00").is_recording());
+        assert!(!vod(2, Some(3_600_000), "2026-11-29 12:00:00").is_recording());
+        // Some API responses omit the duration while the stream is running.
+        let mut live = vod(3, None, "2026-11-29 12:00:00");
+        live.is_live = true;
+        assert!(live.is_recording());
+        // ... but a VOD without a duration is not a recording.
+        let mut broken = vod(4, None, "2026-11-29 12:00:00");
+        broken.is_live = false;
+        assert!(!broken.is_recording());
+    }
+
+    #[test]
+    fn picks_the_newest_recording() {
+        let list = vec![
+            vod(1, Some(3_600_000), "2026-11-29 10:00:00"),
+            vod(2, Some(0), "2026-11-29 12:00:00"),
+            vod(3, Some(0), "2026-11-28 12:00:00"),
+        ];
+        assert_eq!(pick_recording(list).and_then(|vod| vod.id), Some(2));
+        assert!(pick_recording(vec![vod(4, Some(3_600_000), "2026-11-29 10:00:00")]).is_none());
     }
 }

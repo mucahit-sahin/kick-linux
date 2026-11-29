@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod discord;
 mod download;
+mod dvr;
 mod fmt;
 mod mpv;
 mod ui;
@@ -214,6 +215,15 @@ const CSS: &str = r#"
     padding: 1px 8px;
     font-size: 10px;
     font-weight: bold;
+}
+/* While the live stream is rewound, the badge becomes the "go to live" button. */
+.live-badge-rewound {
+    background-color: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.85);
+    padding: 0 7px;
+}
+.live-badge-rewound:hover {
+    background-color: rgba(255, 255, 255, 0.18);
 }
 
 .channel-card {

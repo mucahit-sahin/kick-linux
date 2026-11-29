@@ -31,6 +31,10 @@ Player — video playback with quality, speed and silence controls:
 - Download replays in the quality of your choice and watch them later offline
   (stored under `~/.local/share/kick-lite/downloads`, listed on the home page)
 - Play/pause, seeking, volume and fullscreen controls
+- Live rewind (DVR): on live streams, a timeline lets you rewind to the start
+  of the stream and back; a LIVE button jumps back to the low-latency live
+  edge. Works while the channel's ongoing recording is available; otherwise the
+  live player is unchanged. (Mini players are unaffected.)
 - Skip silent parts in replays (VOD), can be toggled on/off
 - Silence threshold (dB) and minimum silence duration adjustable from the menu
 - Discord Rich Presence while watching a livestream or a replay (off by default,

@@ -6,7 +6,7 @@ pub mod home;
 pub mod multi;
 pub mod player;
 
-use crate::{api, config, discord, download, fmt, mpv};
+use crate::{api, config, discord, download, dvr, fmt, mpv};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -126,6 +126,12 @@ pub struct App {
     load_started: Cell<Option<Instant>>,
     resume_pending: Cell<Option<f64>>,
     live_catch_up: Cell<bool>,
+    /// Local proxy for the live stream's ongoing recording, when Kick has one.
+    /// Present means the live timeline can be rewound.
+    dvr: RefCell<Option<std::sync::Arc<dvr::DvrProxy>>>,
+    /// Whether the focused live stream is currently played from the recording
+    /// (timeshift) instead of the low-latency live URL.
+    dvr_active: Cell<bool>,
     pub active_downloads: RefCell<HashMap<String, ActiveDownload>>,
     download_indicator: gtk::Button,
     download_indicator_label: gtk::Label,
@@ -147,10 +153,7 @@ fn build_menu(english: bool) -> gio::Menu {
         }),
         Some("app.silence-settings"),
     );
-    model.append(
-        Some("Discord Rich Presence"),
-        Some("app.discord-rpc"),
-    );
+    model.append(Some("Discord Rich Presence"), Some("app.discord-rpc"));
     model.append(
         Some(if english {
             "Close mini players"
@@ -291,7 +294,9 @@ impl App {
         side_scroll.set_vexpand(true);
         side_scroll.set_child(Some(&sidebar_list));
 
-        let sidebar_empty = gtk::Label::new(Some("You are not following any channels yet.\nSearch for a channel above."));
+        let sidebar_empty = gtk::Label::new(Some(
+            "You are not following any channels yet.\nSearch for a channel above.",
+        ));
         sidebar_empty.set_wrap(true);
         sidebar_empty.set_justify(gtk::Justification::Center);
         sidebar_empty.add_css_class("dim-label");
@@ -433,6 +438,8 @@ impl App {
             load_started: Cell::new(None),
             resume_pending: Cell::new(None),
             live_catch_up: Cell::new(false),
+            dvr: RefCell::new(None),
+            dvr_active: Cell::new(false),
             active_downloads: RefCell::new(HashMap::new()),
             download_indicator: download_indicator.clone(),
             download_indicator_label,
@@ -500,11 +507,19 @@ impl App {
     }
 
     pub fn text<'a>(&self, tr: &'a str, en: &'a str) -> &'a str {
-        if self.is_english() { en } else { tr }
+        if self.is_english() {
+            en
+        } else {
+            tr
+        }
     }
 
     fn change_language(self: &Rc<Self>, selected: &str) {
-        let lang = if selected == "auto" { system_language() } else { selected.to_string() };
+        let lang = if selected == "auto" {
+            system_language()
+        } else {
+            selected.to_string()
+        };
         *self.language.borrow_mut() = lang;
         self.cfg.borrow_mut().language = selected.to_string();
         let cfg = self.cfg.borrow().clone();
@@ -542,8 +557,8 @@ impl App {
             cfg.silence_noise_db as f64,
             -80.0,
             0.0,
-            1.0,   // step increment
-            10.0,  // page increment
+            1.0,  // step increment
+            10.0, // page increment
             0.0,
         );
         let noise = adw::SpinRow::builder()
@@ -571,8 +586,8 @@ impl App {
             cfg.silence_duration,
             0.1,
             10.0,
-            0.1,  // step increment
-            1.0,  // page increment
+            0.1, // step increment
+            1.0, // page increment
             0.0,
         );
         let duration = adw::SpinRow::builder()
@@ -611,10 +626,10 @@ impl App {
                 glib::timeout_add_local(std::time::Duration::from_millis(350), move || {
                     if generation.get() == my_generation {
                         let cfg = a.cfg.borrow().clone();
-                        if let Err(err) = a.player.apply_silence_filter(
-                            a.effective_silence_db(),
-                            cfg.silence_duration,
-                        ) {
+                        if let Err(err) = a
+                            .player
+                            .apply_silence_filter(a.effective_silence_db(), cfg.silence_duration)
+                        {
                             eprintln!("Could not apply silence filter: {err}");
                         }
                         let _ = config::save(&cfg);
@@ -816,14 +831,34 @@ impl App {
     fn apply_language(self: &Rc<Self>) {
         let en = self.is_english();
         crate::set_messages_locale(&self.cfg.borrow().language);
-        self.window.set_title(Some(if en { "Kick Lite" } else { "Kick Lite" }));
-        self.search.set_placeholder_text(Some(if en { "Channel name or Kick link…" } else { "Kanal adı veya Kick bağlantısı…" }));
-        self.sidebar_title.set_text(if en { "Following" } else { "Takip edilenler" });
-        self.sidebar_empty.set_text(if en { "You are not following any channels yet.\nSearch for a channel above." } else { "Henüz kanal takip etmiyorsun.\nÜstteki arama alanına bir kanal adı yaz." });
-        self.refresh_btn.set_tooltip_text(Some(if en { "Refresh followed channels" } else { "Takip edilenleri yenile" }));
-        self.add_btn.set_tooltip_text(Some(if en { "Add channel" } else { "Kanal ekle" }));
-        self.search.set_tooltip_text(Some(if en { "Enter a channel name or Kick link" } else { "Kanal adı veya Kick bağlantısı gir" }));
-        self.menu_btn.set_tooltip_text(Some(if en { "Menu" } else { "Menü" }));
+        self.window
+            .set_title(Some(if en { "Kick Lite" } else { "Kick Lite" }));
+        self.search.set_placeholder_text(Some(if en {
+            "Channel name or Kick link…"
+        } else {
+            "Kanal adı veya Kick bağlantısı…"
+        }));
+        self.sidebar_title
+            .set_text(if en { "Following" } else { "Takip edilenler" });
+        self.sidebar_empty.set_text(if en {
+            "You are not following any channels yet.\nSearch for a channel above."
+        } else {
+            "Henüz kanal takip etmiyorsun.\nÜstteki arama alanına bir kanal adı yaz."
+        });
+        self.refresh_btn.set_tooltip_text(Some(if en {
+            "Refresh followed channels"
+        } else {
+            "Takip edilenleri yenile"
+        }));
+        self.add_btn
+            .set_tooltip_text(Some(if en { "Add channel" } else { "Kanal ekle" }));
+        self.search.set_tooltip_text(Some(if en {
+            "Enter a channel name or Kick link"
+        } else {
+            "Kanal adı veya Kick bağlantısı gir"
+        }));
+        self.menu_btn
+            .set_tooltip_text(Some(if en { "Menu" } else { "Menü" }));
         // Rebuild the model after the current event finishes: the language
         // action is invoked from inside the open popover, where GTK may ignore
         // a model swap. Dropping and resetting the model forces a fresh popover.
@@ -851,7 +886,8 @@ impl App {
         for mini in self.mini_players.borrow().iter() {
             mini.page.borrow().set_language(en);
         }
-        self.downloads_btn.set_tooltip_text(Some(if en { "Downloads" } else { "İndirilenler" }));
+        self.downloads_btn
+            .set_tooltip_text(Some(if en { "Downloads" } else { "İndirilenler" }));
         self.rebuild_sidebar();
         home::render(self);
         downloads::render(self);
@@ -963,16 +999,29 @@ impl App {
                     return glib::Propagation::Stop;
                 }
                 if keyval == Key::Left || keyval == Key::Right {
-                    let is_vod = a
-                        .current_media
-                        .borrow()
-                        .as_ref()
-                        .map(|m| m.kind == MediaKind::Vod)
-                        .unwrap_or(false);
-                    if is_vod {
+                    let kind = a.current_media.borrow().as_ref().map(|m| m.kind);
+                    if kind == Some(MediaKind::Vod) {
                         a.player.clear_silence();
                         a.player
                             .seek_relative(if keyval == Key::Left { -10.0 } else { 10.0 });
+                        a.poke_controls();
+                        return glib::Propagation::Stop;
+                    }
+                    // Live streams with an ongoing recording can be rewound too.
+                    if kind == Some(MediaKind::Live) && a.dvr.borrow().is_some() {
+                        if a.dvr_active.get() {
+                            a.player.clear_silence();
+                            a.player
+                                .seek_relative(if keyval == Key::Left { -10.0 } else { 10.0 });
+                        } else if keyval == Key::Left {
+                            let length = a
+                                .dvr
+                                .borrow()
+                                .as_ref()
+                                .map(|proxy| proxy.elapsed_secs())
+                                .unwrap_or(0.0);
+                            a.enter_timeshift((length - 10.0).max(0.0));
+                        }
                         a.poke_controls();
                         return glib::Propagation::Stop;
                     }
@@ -1062,7 +1111,8 @@ impl App {
                 (true, true) => {
                     let va = ca.map(|c| c.viewers()).unwrap_or(0);
                     let vb = cb.map(|c| c.viewers()).unwrap_or(0);
-                    vb.cmp(&va).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    vb.cmp(&va)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 }
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
@@ -1149,7 +1199,11 @@ impl App {
         if ch.is_live() {
             v.dot.remove_css_class("offline-dot");
             v.dot.add_css_class("live-dot");
-            let text = if self.is_english() { format!("{} viewers", fmt::human_count(ch.viewers())) } else { format!("{} izleyici", fmt::human_count(ch.viewers())) };
+            let text = if self.is_english() {
+                format!("{} viewers", fmt::human_count(ch.viewers()))
+            } else {
+                format!("{} izleyici", fmt::human_count(ch.viewers()))
+            };
             v.info.set_text(&text);
         } else {
             v.dot.remove_css_class("live-dot");
@@ -1161,7 +1215,8 @@ impl App {
     fn update_sidebar_title(&self) {
         let cfg = self.cfg.borrow();
         if cfg.followed.is_empty() {
-            self.sidebar_title.set_text(self.text("Takip edilenler", "Following"));
+            self.sidebar_title
+                .set_text(self.text("Takip edilenler", "Following"));
             return;
         }
         let status = self.status.borrow();
@@ -1169,8 +1224,11 @@ impl App {
             .iter()
             .filter(|(slug, ch)| ch.is_live() && cfg.is_following(slug))
             .count();
-        self.sidebar_title
-            .set_text(&if self.is_english() { format!("Following · {live} live") } else { format!("Takip edilenler · {live} canlı") });
+        self.sidebar_title.set_text(&if self.is_english() {
+            format!("Following · {live} live")
+        } else {
+            format!("Takip edilenler · {live} canlı")
+        });
     }
 
     pub fn refresh_follows(self: &Rc<Self>) {
@@ -1235,7 +1293,9 @@ impl App {
                     };
                     for vod in vods {
                         let Some(url) = vod.url() else { continue };
-                        let Some(position) = positions.get(url).copied() else { continue };
+                        let Some(position) = positions.get(url).copied() else {
+                            continue;
+                        };
                         found.push(config::ResumeVideo {
                             url: url.to_string(),
                             title: vod.title().to_string(),
@@ -1301,7 +1361,9 @@ impl App {
             move || {
                 let result = api::channel(&slug);
                 let videos = match &result {
-                    Ok(ch) if ch.vod_enabled => Some(api::vods(&ch.slug).map_err(|e| format!("{e:#}"))),
+                    Ok(ch) if ch.vod_enabled => {
+                        Some(api::vods(&ch.slug).map_err(|e| format!("{e:#}")))
+                    }
                     Ok(_) => Some(Ok(Vec::new())),
                     Err(_) => None,
                 };
@@ -1330,7 +1392,11 @@ impl App {
                         a.current_channel.replace(Some(ch));
                         match videos {
                             Some(Ok(list)) => {
-                                a.current_vods.replace(list);
+                                // The ongoing recording used for live rewind has
+                                // no duration yet; it is not a replay.
+                                a.current_vods.replace(
+                                    list.into_iter().filter(|vod| !vod.is_recording()).collect(),
+                                );
                                 a.vods_loaded.set(true);
                             }
                             Some(Err(err)) => {
@@ -1344,7 +1410,10 @@ impl App {
                         channel::render(&a);
                     }
                     Err(err) => {
-                        a.toast(&format!("{}: {err}", a.text("Kanal açılamadı", "Could not open channel")));
+                        a.toast(&format!(
+                            "{}: {err}",
+                            a.text("Kanal açılamadı", "Could not open channel")
+                        ));
                         a.stack.set_visible_child_name("home");
                         home::render(&a);
                     }
@@ -1395,7 +1464,10 @@ impl App {
     /// Fetches the available qualities of a replay and lets the user pick one.
     pub fn download_vod(self: &Rc<Self>, vod: api::Vod) {
         let Some(master) = vod.url().map(str::to_string) else {
-            self.toast(self.text("Bu tekrarın oynatma bağlantısı yok", "This replay has no playable URL"));
+            self.toast(self.text(
+                "Bu tekrarın oynatma bağlantısı yok",
+                "This replay has no playable URL",
+            ));
             return;
         };
         let (slug, name) = self
@@ -1430,7 +1502,9 @@ impl App {
         content.set_margin_start(18);
         content.set_margin_end(18);
 
-        let heading = gtk::Label::new(Some(self.text("İndirilecek kaliteyi seç", "Select the quality to download")));
+        let heading = gtk::Label::new(Some(
+            self.text("İndirilecek kaliteyi seç", "Select the quality to download"),
+        ));
         heading.add_css_class("title-3");
         heading.set_xalign(0.0);
         let title = gtk::Label::new(Some(vod.title()));
@@ -1446,7 +1520,10 @@ impl App {
         list.set_selection_mode(gtk::SelectionMode::None);
 
         let mut choices: Vec<(String, Option<String>)> = Vec::new();
-        choices.push((self.text("Otomatik (en iyi)", "Auto (best)").to_string(), None));
+        choices.push((
+            self.text("Otomatik (en iyi)", "Auto (best)").to_string(),
+            None,
+        ));
         for variant in &variants {
             choices.push((variant.label(), Some(variant.url.clone())));
         }
@@ -1539,7 +1616,8 @@ impl App {
             while let Ok(event) = handle.rx.recv().await {
                 match event {
                     download::Event::Progress { done, total, bytes } => {
-                        if let Some(active) = a.active_downloads.borrow_mut().get_mut(&progress_id) {
+                        if let Some(active) = a.active_downloads.borrow_mut().get_mut(&progress_id)
+                        {
                             active.done = done;
                             active.total = total;
                             active.bytes = bytes;
@@ -1600,7 +1678,8 @@ impl App {
         }
 
         let count = active.len();
-        let measured: Vec<&ActiveDownload> = active.values().filter(|item| item.total > 0).collect();
+        let measured: Vec<&ActiveDownload> =
+            active.values().filter(|item| item.total > 0).collect();
         let percent = if measured.is_empty() {
             None
         } else {
@@ -1611,10 +1690,9 @@ impl App {
         let text = match (count, percent) {
             (1, Some(percent)) => format!("{} %{percent}", self.text("İndiriliyor", "Downloading")),
             (1, None) => self.text("İndiriliyor…", "Downloading…").to_string(),
-            (count, Some(percent)) => format!(
-                "{count} {} · %{percent}",
-                self.text("indirme", "downloads")
-            ),
+            (count, Some(percent)) => {
+                format!("{count} {} · %{percent}", self.text("indirme", "downloads"))
+            }
             (count, None) => format!("{count} {}…", self.text("indirme", "downloads")),
         };
         self.download_indicator_label.set_text(&text);
@@ -1663,7 +1741,10 @@ impl App {
             let snapshot = cfg.clone();
             drop(cfg);
             if let Err(err) = config::save(&snapshot) {
-                self.toast(&format!("{}: {err}", self.text("Kayıt silinemedi", "Could not remove item")));
+                self.toast(&format!(
+                    "{}: {err}",
+                    self.text("Kayıt silinemedi", "Could not remove item")
+                ));
                 return;
             }
         }
@@ -1682,7 +1763,9 @@ impl App {
             move || api::channel(&slug),
             move |result| match result {
                 Ok(fresh) => {
-                    a.status.borrow_mut().insert(fresh.slug.clone(), fresh.clone());
+                    a.status
+                        .borrow_mut()
+                        .insert(fresh.slug.clone(), fresh.clone());
                     a.update_sidebar_row(&fresh);
                     a.current_channel.replace(Some(fresh.clone()));
                     match fresh.live_url().map(|u| u.to_string()) {
@@ -1706,7 +1789,10 @@ impl App {
                             a.play_media(media, "channel");
                         }
                         None => {
-                            a.toast(a.text("Kanal şu anda canlı değil", "Channel is not live right now"));
+                            a.toast(a.text(
+                                "Kanal şu anda canlı değil",
+                                "Channel is not live right now",
+                            ));
                             channel::render(&a);
                         }
                     }
@@ -1721,7 +1807,10 @@ impl App {
             return;
         }
         let Some(url) = vod.url().map(|u| u.to_string()) else {
-            self.toast(self.text("Bu tekrarın oynatma bağlantısı yok", "This replay has no playable URL"));
+            self.toast(self.text(
+                "Bu tekrarın oynatma bağlantısı yok",
+                "This replay has no playable URL",
+            ));
             return;
         };
         let start = self
@@ -1771,21 +1860,27 @@ impl App {
         let seq = self.media_seq.get();
         self.phase.set(Phase::Loading);
         self.load_started.set(Some(Instant::now()));
-        self.resume_pending.set(
-            (media.kind == MediaKind::Vod && media.start > 0.5).then_some(media.start),
-        );
+        self.resume_pending
+            .set((media.kind == MediaKind::Vod && media.start > 0.5).then_some(media.start));
         let catch_up = media.kind == MediaKind::Live;
         self.live_catch_up.set(catch_up);
-        self.player.set_silence_allowed(media.kind == MediaKind::Vod);
+        self.dvr.replace(None);
+        self.dvr_active.set(false);
+        self.player
+            .set_silence_allowed(media.kind == MediaKind::Vod);
         self.player.set_speed(if catch_up { 2.0 } else { 1.0 });
-        self.page().speed_btn.set_label(if catch_up { "2x" } else { "1x" });
+        self.page()
+            .speed_btn
+            .set_label(if catch_up { "2x" } else { "1x" });
 
         self.page().set_media(&media);
         self.current_media.replace(Some(media.clone()));
         self.show_full_player();
         self.stack.set_visible_child_name("player");
-        self.window
-            .set_title(Some(&format!("{} — Kick Lite", fmt::shorten(&media.title, 48))));
+        self.window.set_title(Some(&format!(
+            "{} — Kick Lite",
+            fmt::shorten(&media.title, 48)
+        )));
         self.page().set_controls_visible(true);
         self.poke_controls();
 
@@ -1796,30 +1891,116 @@ impl App {
         };
         if let Err(err) = self.player.load(&media.url, start) {
             self.phase.set(Phase::Ended);
-            self.page().show_status(self.text("Yayın açılamadı", "Could not open stream"));
+            self.page()
+                .show_status(self.text("Yayın açılamadı", "Could not open stream"));
             self.toast(&format!("{err:#}"));
         }
 
         // Offline downloads have a fixed quality baked into the local playlist.
         if media.download_id.is_none() {
             self.page().quality_btn.set_sensitive(true);
-            let master = media.master.clone();
-            let a = self.clone();
-            spawn_task(
-                move || api::hls_variants(&master).unwrap_or_default(),
-                move |variants| {
-                    if a.media_seq.get() != seq {
-                        return;
-                    }
-                    a.page().set_variants(&a, &variants);
-                    a.apply_remembered_quality(&variants);
-                },
-            );
+            self.refresh_variants(media.master.clone(), seq, true);
         } else {
             self.page().quality_btn.set_sensitive(false);
             self.page().set_variants(self, &[]);
         }
+        // A live stream may have an ongoing recording that makes rewinding
+        // possible. Detection runs in the background; if there is none, the
+        // live player keeps its normal layout and behaviour.
+        if media.kind == MediaKind::Live {
+            if let Some(slug) = media.slug.clone() {
+                self.detect_dvr(slug, seq);
+            }
+        }
         self.refresh_stream_actions();
+    }
+
+    /// Loads the quality variants of `master` and refreshes the picker.
+    /// `apply_remembered` also switches to the remembered tier, which is what
+    /// a freshly opened stream does.
+    fn refresh_variants(self: &Rc<Self>, master: String, seq: u64, apply_remembered: bool) {
+        let a = self.clone();
+        spawn_task(
+            move || api::hls_variants(&master).unwrap_or_default(),
+            move |variants| {
+                if a.media_seq.get() != seq {
+                    return;
+                }
+                a.page().set_variants(&a, &variants);
+                if apply_remembered {
+                    a.apply_remembered_quality(&variants);
+                }
+            },
+        );
+    }
+
+    /// Looks for the ongoing recording Kick writes for a live channel and, if
+    /// it exists, starts the local DVR proxy. Retries briefly because the
+    /// recording entry can appear a little after the stream itself.
+    fn detect_dvr(self: &Rc<Self>, slug: String, seq: u64) {
+        if self.dvr.borrow().is_some() {
+            return;
+        }
+        let a = self.clone();
+        let lookup = slug.clone();
+        spawn_task(
+            move || {
+                for attempt in 0..3 {
+                    if let Some(recording) = api::ongoing_recording(&lookup) {
+                        return Some(recording);
+                    }
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_secs(15));
+                    }
+                }
+                None
+            },
+            move |recording| {
+                if a.media_seq.get() != seq {
+                    return;
+                }
+                let Some(recording) = recording else {
+                    return;
+                };
+                let still_live = a.current_media.borrow().as_ref().is_some_and(|media| {
+                    media.kind == MediaKind::Live && media.slug.as_deref() == Some(slug.as_str())
+                });
+                if !still_live || a.dvr.borrow().is_some() {
+                    return;
+                }
+                let Some(url) = recording.url().map(str::to_string) else {
+                    return;
+                };
+                let started = recording.created_epoch().unwrap_or_else(fmt::now_epoch);
+                let a = a.clone();
+                spawn_task(
+                    move || dvr::DvrProxy::start(&url, started).map_err(|err| format!("{err:#}")),
+                    move |result| {
+                        if a.media_seq.get() != seq {
+                            return;
+                        }
+                        let still_live = a.current_media.borrow().as_ref().is_some_and(|media| {
+                            media.kind == MediaKind::Live
+                                && media.slug.as_deref() == Some(slug.as_str())
+                        });
+                        if !still_live || a.dvr.borrow().is_some() {
+                            return;
+                        }
+                        match result {
+                            Ok(proxy) => {
+                                a.dvr.replace(Some(proxy));
+                                a.page().set_dvr_available(true);
+                            }
+                            Err(err) => {
+                                // Graceful degradation: the live stream keeps
+                                // playing exactly as before.
+                                eprintln!("dvr: could not start rewind support: {err}");
+                            }
+                        }
+                    },
+                );
+            },
+        );
     }
 
     // ---- multi-view ----
@@ -1854,7 +2035,9 @@ impl App {
                             download_id: None,
                         });
                     }
-                    None => a.toast(a.text("Kanal şu anda canlı değil", "Channel is not live right now")),
+                    None => a.toast(
+                        a.text("Kanal şu anda canlı değil", "Channel is not live right now"),
+                    ),
                 },
                 Err(err) => a.toast(&format!("{err:#}")),
             },
@@ -2035,6 +2218,12 @@ impl App {
             return;
         }
 
+        // A rewound live stream cannot move to a mini tile (its local proxy
+        // belongs to the focused slot), so return it to the live edge first.
+        if self.dvr_active.get() {
+            self.go_live();
+        }
+
         self.save_current_position();
 
         // Repoint only the app's mini/full handles. Each page keeps its own
@@ -2065,9 +2254,17 @@ impl App {
             .insert_after(&self.stack_overlay, Some(&self.stack));
 
         focused.set_controls_visible(false);
-        focused.hide_generation.set(focused.hide_generation.get() + 1);
+        focused
+            .hide_generation
+            .set(focused.hide_generation.get() + 1);
         focused.set_mini_click_enabled(true);
         focused.mini_close.set_visible(true);
+        focused.set_dvr_available(false);
+        focused.set_rewound(false);
+        // A stream returned to live before demotion must not inherit 2x catch-up.
+        self.live_catch_up.set(false);
+        focused.player.set_speed(1.0);
+        focused.speed_btn.set_label("1x");
         target.set_controls_visible(true);
         target.set_mini_click_enabled(false);
         target.mini_close.set_visible(false);
@@ -2088,11 +2285,17 @@ impl App {
         self.load_started.set(None);
         self.resume_pending.set(None);
         self.live_catch_up.set(false);
+        self.dvr.replace(None);
+        self.dvr_active.set(false);
         self.reset_auto_silence();
         target.set_media_info(&incoming);
+        target.set_dvr_available(false);
+        target.set_rewound(false);
         target.hide_status();
         target.speed_btn.set_label("1x");
-        target.quality_btn.set_sensitive(incoming.download_id.is_none());
+        target
+            .quality_btn
+            .set_sensitive(incoming.download_id.is_none());
 
         self.stack.set_visible_child_name("player");
         self.window.set_title(Some(&format!(
@@ -2103,20 +2306,15 @@ impl App {
 
         // Quality options belong to the stream, so refresh them for the new one.
         if incoming.download_id.is_none() {
-            let master = incoming.master.clone();
-            let a = self.clone();
-            spawn_task(
-                move || api::hls_variants(&master).unwrap_or_default(),
-                move |variants| {
-                    if a.media_seq.get() != seq {
-                        return;
-                    }
-                    a.page().set_variants(&a, &variants);
-                    a.apply_remembered_quality(&variants);
-                },
-            );
+            self.refresh_variants(incoming.master.clone(), seq, true);
         } else {
             self.page().set_variants(self, &[]);
+        }
+        // The promoted stream may have its own ongoing recording.
+        if incoming.kind == MediaKind::Live {
+            if let Some(slug) = incoming.slug.clone() {
+                self.detect_dvr(slug, seq);
+            }
         }
     }
 
@@ -2152,6 +2350,11 @@ impl App {
     /// Re-applies the remembered quality to a freshly opened stream. Variant
     /// URLs are stream-specific, so the tier is matched by its visible label.
     fn apply_remembered_quality(self: &Rc<Self>, variants: &[api::Variant]) {
+        // Never let a stale async variant list switch a rewound live stream
+        // back to a live (non-proxy) URL or override DVR playback.
+        if self.dvr_active.get() {
+            return;
+        }
         let Some(label) = self.cfg.borrow().quality.clone() else {
             return;
         };
@@ -2163,7 +2366,7 @@ impl App {
             .borrow()
             .as_ref()
             .map_or(false, |media| media.url == variant.url);
-        if !already {
+        if !already && !self.dvr_active.get() {
             self.switch_quality(Some(variant.url.clone()), variant.label());
         }
     }
@@ -2173,13 +2376,28 @@ impl App {
             return;
         };
         let pos = self.player.position().unwrap_or(0.0);
+        // A live stream played from the DVR recording keeps its position like a
+        // replay; the low-latency live edge does not.
+        let keep_position = media.kind == MediaKind::Vod
+            || (media.kind == MediaKind::Live && self.dvr_active.get());
         // Keep the resume target while the replacement HLS stream is loading;
         // otherwise the load callback may start from zero after a quality switch.
-        if media.kind == MediaKind::Vod && pos > 0.5 {
+        if keep_position && pos > 0.5 {
             self.resume_pending.set(Some(pos));
         }
         let auto = url.is_none();
-        media.url = url.unwrap_or_else(|| media.master.clone());
+        // While rewound, "auto" must stay on the recording's proxy master;
+        // the original master would jump back to the low-latency live stream.
+        media.url = match url {
+            Some(url) => url,
+            None if media.kind == MediaKind::Live && self.dvr_active.get() => self
+                .dvr
+                .borrow()
+                .as_ref()
+                .map(|proxy| proxy.master_url())
+                .unwrap_or_else(|| media.master.clone()),
+            None => media.master.clone(),
+        };
         self.current_media.replace(Some(media.clone()));
         self.remember_quality(if auto { None } else { Some(label.clone()) });
         self.page().quality_btn.set_label(&label);
@@ -2187,12 +2405,9 @@ impl App {
         self.phase.set(Phase::Loading);
         self.load_started.set(Some(Instant::now()));
         self.page().spinner.start();
-        self.page().show_status(self.text("Kalite değiştiriliyor…", "Changing quality…"));
-        let start = if media.kind == MediaKind::Vod {
-            Some(pos.max(media.start))
-        } else {
-            None
-        };
+        self.page()
+            .show_status(self.text("Kalite değiştiriliyor…", "Changing quality…"));
+        let start = if keep_position { Some(pos.max(media.start)) } else { None };
         if let Err(err) = self.player.load(&media.url, start) {
             self.toast(&format!("{err:#}"));
         }
@@ -2206,7 +2421,23 @@ impl App {
         self.player.stop();
         self.resume_pending.set(None);
         self.live_catch_up.set(false);
+        self.dvr.replace(None);
+        self.dvr_active.set(false);
         self.current_media.replace(None);
+        // Clear any live-DVR timeline state so the next stream starts clean
+        // and no stale duration/position or pending seek is left behind.
+        let page = self.page();
+        page.set_dvr_available(false);
+        page.set_rewound(false);
+        page.seek.adjustment().set_upper(1.0);
+        page.seek.set_value(0.0);
+        page.seek.adjustment().set_value(0.0);
+        page.pending_seek.set(None);
+        page.last_user_change.set(None);
+        page.pos.set_text("0:00");
+        page.dur.set_text("");
+        page.speed_btn.set_label("1x");
+        page.player.set_speed(1.0);
         self.page().page.set_visible(false);
         self.media_seq.set(self.media_seq.get() + 1);
         self.phase.set(Phase::Idle);
@@ -2277,8 +2508,17 @@ impl App {
         self.show_full_player();
         self.stack.set_visible_child_name("player");
         self.page().set_controls_visible(true);
-        self.window
-            .set_title(Some(&format!("{} — Kick Lite", fmt::shorten(&media.title, 48))));
+        // Restore the live-DVR timeline when returning from a mini tile. The
+        // proxy is still alive (`self.dvr`); a mini tile only hid the seek bar.
+        // `dvr_active` is false (mini demotion returned to live), so this just
+        // shows the timeline at the live edge. `promote_page` is unaffected.
+        if media.kind == MediaKind::Live && self.dvr.borrow().is_some() {
+            self.page().set_dvr_available(true);
+        }
+        self.window.set_title(Some(&format!(
+            "{} — Kick Lite",
+            fmt::shorten(&media.title, 48)
+        )));
         self.poke_controls();
     }
 
@@ -2293,13 +2533,28 @@ impl App {
             .insert_after(&self.stack_overlay, Some(&self.stack));
     }
 
-    fn show_mini_player(&self) {
+    fn show_mini_player(self: &Rc<Self>) {
+        // A rewound live stream is played through a local DVR proxy that is
+        // tied to the focused slot. Never demote it to a mini tile while still
+        // on the proxy; return to the low-latency live edge first, and never
+        // leave a mini on the proxy after the proxy can be dropped.
+        if self.dvr_active.get() {
+            self.go_live();
+            // Going to live restores 2x catch-up for the full player; a mini
+            // tile must not inherit it.
+            self.live_catch_up.set(false);
+            self.player.set_speed(1.0);
+        }
         let page = self.page();
         let index = self.mini_players.borrow().len();
         Self::set_mini_layout(&page.page, index);
         page.set_mini_click_enabled(true);
         page.mini_close.set_visible(true);
         page.set_controls_visible(false);
+        page.set_dvr_available(false);
+        page.set_rewound(false);
+        page.speed_btn.set_label("1x");
+        page.player.set_speed(1.0);
         page.page
             .insert_before(&self.stack_overlay, None::<&gtk::Widget>);
     }
@@ -2316,8 +2571,13 @@ impl App {
         self.page().set_paused(self.player.is_paused());
     }
 
-    /// Reduces latency by consuming the live buffer at 2x speed.
-    pub fn start_live_catch_up(&self) {
+    /// Reduces latency by consuming the live buffer at 2x speed. While the
+    /// stream is rewound, the badge instead jumps back to the live edge.
+    pub fn start_live_catch_up(self: &Rc<Self>) {
+        if self.dvr_active.get() {
+            self.go_live();
+            return;
+        }
         let is_live = self
             .current_media
             .borrow()
@@ -2329,7 +2589,106 @@ impl App {
         self.player.set_speed(2.0);
         self.page().speed_btn.set_label("2x");
         self.live_catch_up.set(true);
-        self.toast(self.text("Gecikme azaltılıyor; canlı yayın 2x hızda oynatılıyor", "Reducing latency; playing the live stream at 2x"));
+        self.toast(self.text(
+            "Gecikme azaltılıyor; canlı yayın 2x hızda oynatılıyor",
+            "Reducing latency; playing the live stream at 2x",
+        ));
+    }
+
+    /// Click on the LIVE badge: catch up while live, return to live while rewound.
+    pub fn on_live_badge(self: &Rc<Self>) {
+        if self.dvr_active.get() {
+            self.go_live();
+        } else {
+            self.start_live_catch_up();
+        }
+    }
+
+    /// Starts playing the live stream from its ongoing recording, at `target`
+    /// seconds from the beginning of the stream.
+    fn enter_timeshift(self: &Rc<Self>, target: f64) {
+        let Some(proxy) = self.dvr.borrow().clone() else {
+            return;
+        };
+        let Some(mut media) = self.current_media.borrow().clone() else {
+            return;
+        };
+        if media.kind != MediaKind::Live {
+            return;
+        }
+        let target = target.max(0.0);
+        media.url = proxy.master_url();
+        self.current_media.replace(Some(media.clone()));
+        self.dvr_active.set(true);
+        self.live_catch_up.set(false);
+        // Seek to the chosen position once the recording has loaded, using the
+        // existing resume_pending + tick seek mechanism.
+        self.resume_pending.set(Some(target));
+        self.page().pending_seek.set(None);
+        self.player.set_silence_allowed(false);
+        self.player.set_speed(1.0);
+        self.page().speed_btn.set_label("1x");
+        self.page().set_rewound(true);
+        self.page().spinner.start();
+        self.page()
+            .show_status(self.text("Geri sarılıyor…", "Rewinding…"));
+        self.phase.set(Phase::Loading);
+        self.load_started.set(Some(Instant::now()));
+        // Live variant URLs would bypass the proxy; they are replaced as soon
+        // as the recording's own variants are known.
+        self.page().quality_btn.set_sensitive(false);
+        let seq = self.media_seq.get();
+        let master = proxy.master_url();
+        let a = self.clone();
+        spawn_task(
+            move || api::hls_variants(&master).unwrap_or_default(),
+            move |variants| {
+                if a.media_seq.get() != seq || !a.dvr_active.get() {
+                    return;
+                }
+                a.page().set_variants(&a, &variants);
+                a.page().quality_btn.set_sensitive(true);
+            },
+        );
+        if let Err(err) = self.player.load(&media.url, Some(target)) {
+            self.toast(&format!("{err:#}"));
+        }
+    }
+
+    /// Returns from the DVR recording to the low-latency live stream.
+    pub fn go_live(self: &Rc<Self>) {
+        let Some(mut media) = self.current_media.borrow().clone() else {
+            return;
+        };
+        if media.kind != MediaKind::Live || !self.dvr_active.get() {
+            return;
+        }
+        media.url = media.master.clone();
+        self.current_media.replace(Some(media.clone()));
+        self.dvr_active.set(false);
+        self.live_catch_up.set(true);
+        self.resume_pending.set(None);
+        // Cancel any in-flight drag/debounce on the live timeline. A pending
+        // `pending_seek` left by a drag would otherwise be consumed by `tick`
+        // after we reload live and re-enter timeshift. LIVE always wins.
+        let page = self.page();
+        page.pending_seek.set(None);
+        page.last_user_change.set(None);
+        self.player.set_silence_allowed(false);
+        self.player.set_speed(2.0);
+        page.speed_btn.set_label("2x");
+        page.set_rewound(false);
+        page.spinner.start();
+        page.show_status(self.text("Canlı yayına dönülüyor…", "Returning to live…"));
+        self.phase.set(Phase::Loading);
+        self.load_started.set(Some(Instant::now()));
+        page.quality_btn.set_sensitive(true);
+        let seq = self.media_seq.get();
+        self.refresh_variants(media.master.clone(), seq, true);
+        if let Err(err) = self.player.load(&media.master, None) {
+            self.toast(&format!("{err:#}"));
+        }
+        self.toast(self.text("Canlı yayına dönüldü", "Back to live"));
     }
 
     pub fn update_volume_icon(&self) {
@@ -2394,7 +2753,10 @@ impl App {
 
     pub fn handle_target(self: &Rc<Self>, text: &str) {
         let Some(target) = api::parse_target(text) else {
-            self.toast(self.text("Kanal adı ya da kick.com bağlantısı girin (ör. xqc)", "Enter a channel name or kick.com URL (e.g. xqc)"));
+            self.toast(self.text(
+                "Kanal adı ya da kick.com bağlantısı girin (ör. xqc)",
+                "Enter a channel name or kick.com URL (e.g. xqc)",
+            ));
             return;
         };
         match target {
@@ -2431,7 +2793,10 @@ impl App {
                                 };
                                 a.play_media(media, "home");
                             }
-                            None => a.toast(a.text("Bu tekrarın oynatma bağlantısı yok", "This replay has no playable URL")),
+                            None => a.toast(a.text(
+                                "Bu tekrarın oynatma bağlantısı yok",
+                                "This replay has no playable URL",
+                            )),
                         },
                         Err(err) => a.toast(&format!("{err:#}")),
                     },
@@ -2478,10 +2843,10 @@ impl App {
         }
         self.reset_auto_silence();
         let cfg = self.cfg.borrow().clone();
-        if let Err(err) = self.player.apply_silence_filter(
-            self.effective_silence_db(),
-            cfg.silence_duration,
-        ) {
+        if let Err(err) = self
+            .player
+            .apply_silence_filter(self.effective_silence_db(), cfg.silence_duration)
+        {
             eprintln!("Could not apply silence threshold: {err}");
         }
         let _ = config::save(&cfg);
@@ -2609,14 +2974,21 @@ impl App {
 
         let state = if channel.is_empty() {
             self.text(
-                if live { "Canlı yayın" } else { "Yayın tekrarı" },
+                if live {
+                    "Canlı yayın"
+                } else {
+                    "Yayın tekrarı"
+                },
                 if live { "Live stream" } else { "Replay" },
             )
             .to_string()
         } else {
             format!(
                 "{} · {}",
-                self.text(if live { "Canlı" } else { "Tekrar" }, if live { "Live" } else { "Replay" }),
+                self.text(
+                    if live { "Canlı" } else { "Tekrar" },
+                    if live { "Live" } else { "Replay" }
+                ),
                 channel
             )
         };
@@ -2672,9 +3044,7 @@ impl App {
 
         match self.phase.get() {
             Phase::Loading => {
-                if self.player.video_height() > 0
-                    || self.player.position().unwrap_or(0.0) > 0.2
-                {
+                if self.player.video_height() > 0 || self.player.position().unwrap_or(0.0) > 0.2 {
                     if let Some(position) = self.resume_pending.take() {
                         self.player.seek(position, true);
                     }
@@ -2685,9 +3055,17 @@ impl App {
                         self.phase.set(Phase::Ended);
                         self.page().spinner.stop();
                         self.page().show_status(if live {
-                            if self.is_english() { "Could not connect to stream or stream ended" } else { "Yayına bağlanılamadı ya da yayın sona erdi" }
+                            if self.is_english() {
+                                "Could not connect to stream or stream ended"
+                            } else {
+                                "Yayına bağlanılamadı ya da yayın sona erdi"
+                            }
                         } else {
-                            if self.is_english() { "Could not open stream" } else { "Yayın açılamadı" }
+                            if self.is_english() {
+                                "Could not open stream"
+                            } else {
+                                "Yayın açılamadı"
+                            }
                         });
                         self.poke_controls();
                     }
@@ -2698,9 +3076,17 @@ impl App {
                 self.player.clear_silence();
                 self.page().spinner.stop();
                 self.page().show_status(if live {
-                    if self.is_english() { "Live stream ended" } else { "Canlı yayın sona erdi" }
+                    if self.is_english() {
+                        "Live stream ended"
+                    } else {
+                        "Canlı yayın sona erdi"
+                    }
                 } else {
-                    if self.is_english() { "Video ended" } else { "Yayın sona erdi" }
+                    if self.is_english() {
+                        "Video ended"
+                    } else {
+                        "Yayın sona erdi"
+                    }
                 });
                 self.cancel_hide_controls();
                 self.page().set_controls_visible(true);
@@ -2708,18 +3094,85 @@ impl App {
             _ => {}
         }
 
-
         self.sync_pause_icon();
 
         if live {
+            let timeshift = self.dvr_active.get();
+            let dvr = self.dvr.borrow().clone();
+            if let Some(proxy) = dvr.as_ref() {
+                let estimate = proxy.elapsed_secs();
+                if !timeshift {
+                    // Timeline at the live edge. A drag rewinds into the
+                    // recording; a drag to the very end means "stay live".
+                    let length = estimate.max(1.0);
+                    let page = self.page();
+                    page.seek.adjustment().set_upper(length);
+                    page.dur.set_text(&fmt::duration(length));
+                    if let Some(target) = page.pending_seek.get() {
+                        let waited = page
+                            .last_user_change
+                            .get()
+                            .map(|t| t.elapsed().as_millis())
+                            .unwrap_or(u128::MAX);
+                        if waited >= 350 {
+                            page.pending_seek.set(None);
+                            if target >= length - 10.0 {
+                                page.seek.set_value(length);
+                                page.pos.set_text(&fmt::duration(length));
+                            } else {
+                                self.enter_timeshift(target);
+                                return;
+                            }
+                        }
+                    } else {
+                        page.seek.set_value(length);
+                        page.pos.set_text(&fmt::duration(length));
+                    }
+                } else {
+                    // DVR playback behaves like a replay, but without resume
+                    // bookkeeping (the media is still a live stream).
+                    let upper = self
+                        .player
+                        .duration()
+                        .filter(|duration| *duration > 0.0)
+                        .unwrap_or(estimate)
+                        .max(1.0);
+                    let page = self.page();
+                    page.seek.adjustment().set_upper(upper);
+                    page.dur.set_text(&fmt::duration(upper));
+                    if let Some(target) = page.pending_seek.get() {
+                        let waited = page
+                            .last_user_change
+                            .get()
+                            .map(|t| t.elapsed().as_millis())
+                            .unwrap_or(u128::MAX);
+                        if waited >= 350 {
+                            page.pending_seek.set(None);
+                            self.player.clear_silence();
+                            self.player.seek(target, true);
+                            page.seek.set_value(target);
+                            page.pos.set_text(&fmt::duration(target));
+                        }
+                    } else if let Some(pos) = self.player.position() {
+                        page.pos.set_text(&fmt::duration(pos));
+                        page.seek.set_value(pos);
+                    }
+                }
+            }
             if self.phase.get() == Phase::Playing
                 && self.live_catch_up.get()
-                && self.player.cache_duration().is_some_and(|seconds| seconds <= 0.5)
+                && self
+                    .player
+                    .cache_duration()
+                    .is_some_and(|seconds| seconds <= 0.5)
             {
                 self.player.set_speed(1.0);
                 self.page().speed_btn.set_label("1x");
                 self.live_catch_up.set(false);
-                self.toast(self.text("Canlı yayın güncel noktaya ulaştı; hız normale döndü", "Live stream caught up; playback speed restored"));
+                self.toast(self.text(
+                    "Canlı yayın güncel noktaya ulaştı; hız normale döndü",
+                    "Live stream caught up; playback speed restored",
+                ));
             }
             return;
         }
@@ -2901,9 +3354,12 @@ fn install_discord_action(gtk_app: &adw::Application, app: &Rc<App>) {
     let action = gio::SimpleAction::new_stateful("discord-rpc", None, &enabled.to_variant());
     let a = app.clone();
     action.connect_change_state(move |action, value| {
-        let next = value
-            .and_then(|v| v.get::<bool>())
-            .unwrap_or_else(|| !action.state().and_then(|v| v.get::<bool>()).unwrap_or(false));
+        let next = value.and_then(|v| v.get::<bool>()).unwrap_or_else(|| {
+            !action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false)
+        });
         action.set_state(&next.to_variant());
         a.set_discord_rpc(next);
     });
@@ -2930,7 +3386,11 @@ fn install_language_actions(gtk_app: &adw::Application, app: &Rc<App>) {
 
 fn system_language() -> String {
     let locale = std::env::var("LANG").unwrap_or_default().to_lowercase();
-    if locale.starts_with("en") { "en".into() } else { "tr".into() }
+    if locale.starts_with("en") {
+        "en".into()
+    } else {
+        "tr".into()
+    }
 }
 
 pub fn clear_container(container: &gtk::Box) {
