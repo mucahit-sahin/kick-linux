@@ -2301,6 +2301,9 @@ impl App {
             .insert_after(&self.stack_overlay, Some(&self.stack));
 
         focused.set_controls_visible(false);
+        // Clear any status overlay started by the `go_live()` above before the
+        // page becomes a mini tile; `tick()` won't hide it outside the player page.
+        focused.hide_status();
         focused
             .hide_generation
             .set(focused.hide_generation.get() + 1);
@@ -2605,6 +2608,9 @@ impl App {
         page.set_mini_click_enabled(true);
         page.mini_close.set_visible(true);
         page.set_controls_visible(false);
+        // `go_live()` above may have left a "returning to live" spinner/status
+        // on this page; the mini tile must not inherit that overlay.
+        page.hide_status();
         page.set_dvr_available(false);
         page.set_rewound(false);
         page.speed_btn.set_label("1x");
@@ -2834,6 +2840,13 @@ impl App {
     }
 
     pub fn poke_controls(self: &Rc<Self>) {
+        // A mini tile must never show the full-screen control bar. An async
+        // callback (e.g. refresh_variants -> switch_quality) can fire after a
+        // stream was demoted to a mini; without this guard it would reveal the
+        // controls inside the tiny tile, where they overlap and hide the video.
+        if self.stack.visible_child_name().as_deref() != Some("player") {
+            return;
+        }
         self.page().set_controls_visible(true);
         self.schedule_hide_controls();
     }
