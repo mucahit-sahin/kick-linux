@@ -35,6 +35,37 @@ pub(crate) fn silence_allowed_for(kind: MediaKind, dvr_active: bool) -> bool {
     }
 }
 
+/// Seconds before a rewound live recording's end at which playback returns to
+/// the low-latency live edge (and silence skipping is turned off).
+pub const LIVE_EDGE_EPSILON_SECS: f64 = 1.5;
+
+/// True when a rewound live stream has really reached the end of the recording
+/// (== live edge) and should switch back to live. Pure for testing. It refuses
+/// to trigger while loading, paused, dragging, re-seeking, before any progress,
+/// or before the recorded duration is known, so it can't fire spuriously.
+pub(crate) fn timeshift_reached_live_edge(
+    phase_playing: bool,
+    paused: bool,
+    pending_seek: bool,
+    resume_pending: bool,
+    progressed: bool,
+    position: Option<f64>,
+    duration: Option<f64>,
+    epsilon: f64,
+) -> bool {
+    if !phase_playing || paused || pending_seek || resume_pending || !progressed {
+        return false;
+    }
+    let (Some(position), Some(duration)) = (position, duration) else {
+        return false;
+    };
+    if !position.is_finite() || !duration.is_finite() || duration <= epsilon {
+        return false;
+    }
+    let position = position.clamp(0.0, duration);
+    position >= duration - epsilon
+}
+
 #[derive(Clone, Debug)]
 pub struct Media {
     pub kind: MediaKind,
@@ -142,6 +173,9 @@ pub struct App {
     /// Whether the focused live stream is currently played from the recording
     /// (timeshift) instead of the low-latency live URL.
     dvr_active: Cell<bool>,
+    /// Set once a timeshift stream has actually advanced after loading; used to
+    /// avoid treating the initial load/seek or a pending drag as 'reached end'.
+    dvr_progressed: Cell<bool>,
     pub active_downloads: RefCell<HashMap<String, ActiveDownload>>,
     download_indicator: gtk::Button,
     download_indicator_label: gtk::Label,
@@ -450,6 +484,7 @@ impl App {
             live_catch_up: Cell::new(false),
             dvr: RefCell::new(None),
             dvr_active: Cell::new(false),
+            dvr_progressed: Cell::new(false),
             active_downloads: RefCell::new(HashMap::new()),
             download_indicator: download_indicator.clone(),
             download_indicator_label,
@@ -2640,6 +2675,7 @@ impl App {
         media.url = proxy.master_url();
         self.current_media.replace(Some(media.clone()));
         self.dvr_active.set(true);
+        self.dvr_progressed.set(false);
         self.live_catch_up.set(false);
         // Seek to the chosen position once the recording has loaded, using the
         // existing resume_pending + tick seek mechanism.
@@ -2690,7 +2726,18 @@ impl App {
     }
 
     /// Returns from the DVR recording to the low-latency live stream.
+    /// Manual LIVE / return-to-live uses 2x catch-up (the existing behavior).
     pub fn go_live(self: &Rc<Self>) {
+        self.go_live_internal(true);
+    }
+
+    /// Returns to live with no 2x catch-up (used when a rewound stream reaches
+    /// the end of the recording automatically): silence off, speed 1x.
+    fn return_to_live_from_timeshift(self: &Rc<Self>) {
+        self.go_live_internal(false);
+    }
+
+    fn go_live_internal(self: &Rc<Self>, catch_up: bool) {
         let Some(mut media) = self.current_media.borrow().clone() else {
             return;
         };
@@ -2700,7 +2747,7 @@ impl App {
         media.url = media.master.clone();
         self.current_media.replace(Some(media.clone()));
         self.dvr_active.set(false);
-        self.live_catch_up.set(true);
+        self.live_catch_up.set(catch_up);
         self.resume_pending.set(None);
         // Cancel any in-flight drag/debounce on the live timeline. A pending
         // `pending_seek` left by a drag would otherwise be consumed by `tick`
@@ -2708,14 +2755,20 @@ impl App {
         let page = self.page();
         page.pending_seek.set(None);
         page.last_user_change.set(None);
-        // Silence skipping only applies to replays / timeshift. At the live
-        // edge it is off and hidden; the user's `skip_silence` preference is
-        // NOT cleared and takes effect again on the next timeshift.
+        // --- ordering: stop silence + clear any pending boost BEFORE speed ---
+        // `set_silence_allowed(false)` ends any active silence boost and
+        // restores saved speed; `clear_silence` is explicit. Then force `speed`
+        // so a pending silence 10x or user 4x cannot leak through, and the
+        // speed button reflects it. Silence skipping only applies to replays /
+        // timeshift; at the live edge it is off and hidden. The user's saved
+        // `skip_silence` preference is NOT cleared and applies next timeshift.
+        self.player.clear_silence();
         self.player.set_silence_allowed(false);
         page.set_silence_visible(false);
         self.reset_auto_silence();
-        self.player.set_speed(2.0);
-        page.speed_btn.set_label("2x");
+        let speed = if catch_up { 2.0 } else { 1.0 };
+        self.player.set_speed(speed);
+        page.speed_btn.set_label(if catch_up { "2x" } else { "1x" });
         page.set_rewound(false);
         page.spinner.start();
         page.show_status(self.text("Canlı yayına dönülüyor…", "Returning to live…"));
@@ -2728,6 +2781,41 @@ impl App {
             self.toast(&format!("{err:#}"));
         }
         self.toast(self.text("Canlı yayına dönüldü", "Back to live"));
+    }
+
+    /// If a rewound live stream has truly reached the end of the recording
+    /// (live edge), return to low-latency live WITHOUT 2x catch-up: silence
+    /// skipping off, speed 1x. `force_end` is set by the mpv EOF/idle path.
+    fn timeshift_return_to_live(self: &Rc<Self>, force_end: bool) -> bool {
+        if !self.dvr_active.get() || self.phase.get() != Phase::Playing {
+            return false;
+        }
+        if self.player.is_paused() {
+            return false;
+        }
+        let page = self.page();
+        if page.pending_seek.get().is_some() || self.resume_pending.get().is_some() {
+            return false;
+        }
+        if !self.dvr_progressed.get() {
+            return false;
+        }
+        let reached = force_end
+            || timeshift_reached_live_edge(
+                true,
+                false,
+                false,
+                false,
+                true,
+                self.player.position(),
+                self.player.duration(),
+                LIVE_EDGE_EPSILON_SECS,
+            );
+        if !reached {
+            return false;
+        }
+        self.return_to_live_from_timeshift();
+        true
     }
 
     pub fn update_volume_icon(&self) {
@@ -3127,6 +3215,12 @@ impl App {
                 }
             }
             Phase::Playing if self.player.is_idle() => {
+                // A rewound live stream that reaches the end of the recording
+                // has reached the live edge: return to live (1x, silence off)
+                // instead of marking the stream 'ended'.
+                if self.dvr_active.get() && self.timeshift_return_to_live(true) {
+                    return;
+                }
                 self.phase.set(Phase::Ended);
                 self.player.clear_silence();
                 self.page().spinner.stop();
@@ -3193,6 +3287,16 @@ impl App {
                         .unwrap_or(estimate)
                         .max(1.0);
                     let page = self.page();
+                    // 'really progressing' guard: a pending drag / re-seek
+                    // restarts progress tracking so it can't fire early.
+                    if page.pending_seek.get().is_some() || self.resume_pending.get().is_some() {
+                        self.dvr_progressed.set(false);
+                    } else if self.player.position().is_some_and(|pos| pos > 0.3) {
+                        self.dvr_progressed.set(true);
+                    }
+                    if self.timeshift_return_to_live(false) {
+                        return;
+                    }
                     page.seek.adjustment().set_upper(upper);
                     page.dur.set_text(&fmt::duration(upper));
                     if let Some(target) = page.pending_seek.get() {
@@ -3498,7 +3602,7 @@ pub fn vod_subtitle(vod: &api::Vod) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_threshold, silence_allowed_for, MediaKind};
+    use super::{auto_threshold, silence_allowed_for, timeshift_reached_live_edge, MediaKind};
 
     #[test]
     fn needs_enough_audio_samples() {
@@ -3533,6 +3637,28 @@ mod tests {
         levels.extend(vec![0.0; 50]);
         let db = auto_threshold(&levels).unwrap();
         assert!((-70..=-20).contains(&db));
+    }
+
+    #[test]
+    fn timeshift_reached_live_edge_conditions() {
+        // playing + progressed + at end (within epsilon) => true
+        assert!(timeshift_reached_live_edge(true, false, false, false, true, Some(9.9), Some(10.0), 1.5));
+        assert!(timeshift_reached_live_edge(true, false, false, false, true, Some(8.6), Some(10.0), 1.5));
+        assert!(timeshift_reached_live_edge(true, false, false, false, true, Some(10.0), Some(10.0), 1.5));
+        // not at end
+        assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(5.0), Some(10.0), 1.5));
+        // not playing / paused / pending drag / re-seek / no progress
+        assert!(!timeshift_reached_live_edge(false, false, false, false, true, Some(9.9), Some(10.0), 1.5));
+        assert!(!timeshift_reached_live_edge(true, true, false, false, true, Some(9.9), Some(10.0), 1.5));
+        assert!(!timeshift_reached_live_edge(true, false, true, false, true, Some(9.9), Some(10.0), 1.5));
+        assert!(!timeshift_reached_live_edge(true, false, false, true, true, Some(9.9), Some(10.0), 1.5));
+        assert!(!timeshift_reached_live_edge(true, false, false, false, false, Some(9.9), Some(10.0), 1.5));
+        // missing / invalid duration or position
+        assert!(!timeshift_reached_live_edge(true, false, false, false, true, None, Some(10.0), 1.5));
+        assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(9.9), None, 1.5));
+        assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(f64::NAN), Some(10.0), 1.5));
+        // duration shorter than epsilon can't trigger
+        assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(1.0), Some(1.0), 1.5));
     }
 
     #[test]
