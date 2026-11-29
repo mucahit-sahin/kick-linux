@@ -479,10 +479,14 @@ impl PlayerPage {
         }
         {
             let a = app.clone();
+            let weak = weak_page.clone();
             self.seek.connect_change_value(move |_scale, _scroll, value| {
                 if a.current_media.borrow().is_some() {
                     pending_seek.set(Some(value));
                     last_user_change.set(Some(Instant::now()));
+                    if let Some(page) = weak.upgrade() {
+                        page.pos.set_text(&fmt::duration(value));
+                    }
                 }
                 glib::Propagation::Proceed
             });
