@@ -35,9 +35,12 @@ pub(crate) fn silence_allowed_for(kind: MediaKind, dvr_active: bool) -> bool {
     }
 }
 
-/// Seconds before a rewound live recording's end at which playback returns to
-/// the low-latency live edge (and silence skipping is turned off).
-pub const LIVE_EDGE_EPSILON_SECS: f64 = 1.5;
+/// How close to the end of the DVR recording a rewound stream must be before it
+/// switches to the low-latency live edge (and silence skipping is turned off).
+/// The recording's media playlist is refreshed about every 12-13s; waiting for
+/// the last 1-2s means sitting at an empty buffer through several refreshes,
+/// so switch while there is still data to play.
+pub const LIVE_EDGE_EPSILON_SECS: f64 = 10.0;
 
 /// True when a rewound live stream has really reached the end of the recording
 /// (== live edge) and should switch back to live. Pure for testing. It refuses
@@ -95,10 +98,57 @@ impl Media {
     }
 }
 
+/// Like `timeshift_reached_live_edge`, but `duration` and `estimate` are
+/// combined via `effective_duration` (growing EVENT playlist safety).
+pub(crate) fn timeshift_reached_live_edge_effective(
+    phase_playing: bool,
+    paused: bool,
+    pending_seek: bool,
+    resume_pending: bool,
+    progressed: bool,
+    position: Option<f64>,
+    duration: Option<f64>,
+    estimate: Option<f64>,
+    epsilon: f64,
+) -> bool {
+    timeshift_reached_live_edge(
+        phase_playing,
+        paused,
+        pending_seek,
+        resume_pending,
+        progressed,
+        position,
+        effective_duration(duration, estimate),
+        epsilon,
+    )
+}
+
 /// Pure rewound check. A stream is rewound iff a DVR proxy is attached and the
 /// played URL differs from the live master.
 pub(crate) fn rewound_url(dvr_present: bool, url: &str, master: &str) -> bool {
     dvr_present && url != master
+}
+
+/// Effective recorded length for a growing EVENT playlist. mpv's `duration`
+/// can stay at the value from load time on a growing live recording; the proxy
+/// `estimate` (`now - recording start`) reflects actual growth. Use the max.
+/// "1x"/"2x"/"4x" label for a playback speed.
+pub(crate) fn speed_label(speed: f64) -> String {
+    let speed = speed.clamp(0.25, 8.0);
+    if (speed - speed.round()).abs() < 1e-6 {
+        format!("{}x", speed.round() as i64)
+    } else {
+        format!("{speed:.2}x")
+    }
+}
+
+pub(crate) fn effective_duration(duration: Option<f64>, estimate: Option<f64>) -> Option<f64> {
+    match (duration, estimate) {
+        (Some(d), Some(e)) => Some(d.max(e)),
+        (Some(d), None) => Some(d),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,6 +240,17 @@ pub struct App {
     /// Set once a timeshift stream has actually advanced after loading; used to
     /// avoid treating the initial load/seek or a pending drag as 'reached end'.
     dvr_progressed: Cell<bool>,
+    /// Whether mpv is currently waiting for data (demuxer underrun). mpv does
+    /// not report `idle-active` during a stall, so without this the player
+    /// freezes with no spinner at all.
+    buffering: Cell<bool>,
+    /// Seconds to seek back into the live window after handing off from the
+    /// DVR recording, so playback continues from the same moment instead of
+    /// skipping the recording-to-live gap.
+    pending_live_seek: Cell<Option<f64>>,
+    /// Ignore "caught up" speed resets for a moment after a handoff/load: the
+    /// demuxer cache briefly reads empty while it refills after a seek.
+    catch_up_hold: Cell<Option<Instant>>,
     pub active_downloads: RefCell<HashMap<String, ActiveDownload>>,
     download_indicator: gtk::Button,
     download_indicator_label: gtk::Label,
@@ -498,6 +559,9 @@ impl App {
             live_catch_up: Cell::new(false),
             dvr_active: Cell::new(false),
             dvr_progressed: Cell::new(false),
+            buffering: Cell::new(false),
+            pending_live_seek: Cell::new(None),
+            catch_up_hold: Cell::new(None),
             active_downloads: RefCell::new(HashMap::new()),
             download_indicator: download_indicator.clone(),
             download_indicator_label,
@@ -2363,6 +2427,8 @@ impl App {
         // Rewound state follows the incoming stream, not the slot.
         self.dvr_active.set(incoming_rewound);
         self.dvr_progressed.set(false);
+        self.pending_live_seek.set(None);
+        self.catch_up_hold.set(None);
         self.reset_auto_silence();
         target.set_media_info(&incoming);
         target.set_dvr_available(incoming.dvr.is_some() && incoming.kind == MediaKind::Live);
@@ -2498,6 +2564,8 @@ impl App {
         self.resume_pending.set(None);
         self.live_catch_up.set(false);
         self.dvr_active.set(false);
+        self.pending_live_seek.set(None);
+        self.catch_up_hold.set(None);
         self.current_media.replace(None);
         // Clear any live-DVR timeline state so the next stream starts clean
         // and no stale duration/position or pending seek is left behind.
@@ -2704,6 +2772,8 @@ impl App {
         self.dvr_active.set(true);
         self.dvr_progressed.set(false);
         self.live_catch_up.set(false);
+        self.pending_live_seek.set(None);
+        self.catch_up_hold.set(None);
         // Seek to the chosen position once the recording has loaded, using the
         // existing resume_pending + tick seek mechanism.
         self.resume_pending.set(Some(target));
@@ -2769,12 +2839,35 @@ impl App {
             return;
         };
         if media.kind != MediaKind::Live || !self.dvr_active.get() {
+            self.pending_live_seek.set(None);
             return;
         }
         media.url = media.master.clone();
         self.current_media.replace(Some(media.clone()));
         self.dvr_active.set(false);
-        self.live_catch_up.set(catch_up);
+        // Stop any pending silence boost BEFORE reading speed so we don't
+        // inherit transient 10x; then `set_speed` clamps 0.25-8.0.
+        self.player.clear_silence();
+        let seek_back = if catch_up {
+            // A manual LIVE click means "jump to now" — no handoff.
+            self.pending_live_seek.set(None);
+            None
+        } else {
+            // Automatic handoff: keep the offset computed in
+            // `timeshift_return_to_live` and close it smoothly at 2x.
+            self.pending_live_seek.get()
+        };
+        let current_speed = self.player.speed();
+        // Catch up at 2x for a handoff; a plain automatic return with no offset
+        // keeps the user's speed. Both are live catch-up at the live edge; tick
+        // reduces speed to 1x once `demuxer-cache-duration <= 0.5`.
+        let speed = if catch_up || seek_back.is_some() {
+            2.0
+        } else {
+            current_speed
+        };
+        self.live_catch_up.set(true);
+        self.catch_up_hold.set(Some(Instant::now()));
         self.resume_pending.set(None);
         // Cancel any in-flight drag/debounce on the live timeline. A pending
         // `pending_seek` left by a drag would otherwise be consumed by `tick`
@@ -2784,18 +2877,16 @@ impl App {
         page.last_user_change.set(None);
         // --- ordering: stop silence + clear any pending boost BEFORE speed ---
         // `set_silence_allowed(false)` ends any active silence boost and
-        // restores saved speed; `clear_silence` is explicit. Then force `speed`
-        // so a pending silence 10x or user 4x cannot leak through, and the
-        // speed button reflects it. Silence skipping only applies to replays /
-        // timeshift; at the live edge it is off and hidden. The user's saved
-        // `skip_silence` preference is NOT cleared and applies next timeshift.
-        self.player.clear_silence();
+        // restores saved speed; `clear_silence` is explicit. Then set `speed`
+        // (manual 2x / automatic preserved) and the speed button. Silence
+        // skipping only applies to replays / timeshift; at the live edge it is
+        // off and hidden. The user's saved `skip_silence` preference is NOT
+        // cleared and applies next timeshift.
         self.player.set_silence_allowed(false);
         page.set_silence_visible(false);
         self.reset_auto_silence();
-        let speed = if catch_up { 2.0 } else { 1.0 };
         self.player.set_speed(speed);
-        page.speed_btn.set_label(if catch_up { "2x" } else { "1x" });
+        page.speed_btn.set_label(&speed_label(speed));
         page.set_rewound(false);
         page.spinner.start();
         page.show_status(self.text("Canlı yayına dönülüyor…", "Returning to live…"));
@@ -2810,9 +2901,10 @@ impl App {
         self.toast(self.text("Canlı yayına dönüldü", "Back to live"));
     }
 
-    /// If a rewound live stream has truly reached the end of the recording
-    /// (live edge), return to low-latency live WITHOUT 2x catch-up: silence
-    /// skipping off, speed 1x. `force_end` is set by the mpv EOF/idle path.
+    /// If a rewound live stream has truly reached the end of the recording,
+    /// return to low-latency live: silence off, the user's current speed kept
+    /// until the real live edge is reached. `force_end` comes from mpv EOF/idle
+    /// and must satisfy the same predicate, so a transient idle cannot jump early.
     fn timeshift_return_to_live(self: &Rc<Self>, force_end: bool) -> bool {
         if !self.dvr_active.get() || self.phase.get() != Phase::Playing {
             return false;
@@ -2827,18 +2919,34 @@ impl App {
         if !self.dvr_progressed.get() {
             return false;
         }
-        let reached = force_end
-            || timeshift_reached_live_edge(
-                true,
-                false,
-                false,
-                false,
-                true,
-                self.player.position(),
-                self.player.duration(),
-                LIVE_EDGE_EPSILON_SECS,
-            );
+        // Compute the handoff offset BEFORE changing any state. The recording
+        // trails live by ~15-30s; seeking into the live window by that amount
+        // keeps the same moment on screen instead of skipping ahead.
+        let position = self.player.position();
+        self.pending_live_seek.set(
+            position
+                .and_then(|pos| self.dvr().and_then(|proxy| proxy.lag_secs(pos)))
+                .map(|lag| lag.min(300.0)),
+        );
+        // Effective length: a growing EVENT playlist may keep mpv `duration`
+        // at its load-time value; the proxy `estimate` tracks real growth.
+        let estimate = self.dvr().map(|proxy| proxy.elapsed_secs());
+        // `force_end` (mpv EOF/idle) is NOT a shortcut: still require progress,
+        // no pending seek, not paused, and position near the real end.
+        let reached = timeshift_reached_live_edge_effective(
+            true,
+            false,
+            page.pending_seek.get().is_some(),
+            self.resume_pending.get().is_some(),
+            self.dvr_progressed.get(),
+            self.player.position(),
+            self.player.duration(),
+            estimate,
+            LIVE_EDGE_EPSILON_SECS,
+        );
+        let _ = force_end;
         if !reached {
+            self.pending_live_seek.set(None);
             return false;
         }
         self.return_to_live_from_timeshift();
@@ -3220,9 +3328,35 @@ impl App {
         };
         let live = media.kind == MediaKind::Live;
 
+        // A live HLS player can run out of data at the tail of the playlist
+        // while mpv is still "playing" (`idle-active` stays false). Show the
+        // spinner so a cache underrun is not mistaken for a frozen app.
+        if self.phase.get() == Phase::Playing {
+            let stalled = self.player.is_cache_stalled();
+            if stalled != self.buffering.get() {
+                self.buffering.set(stalled);
+                let page = self.page();
+                if stalled {
+                    page.spinner.start();
+                    page.show_status(self.text("Tamponlanıyor…", "Buffering…"));
+                } else {
+                    page.hide_status();
+                }
+            }
+        } else {
+            self.buffering.set(false);
+        }
+
         match self.phase.get() {
             Phase::Loading => {
                 if self.player.video_height() > 0 || self.player.position().unwrap_or(0.0) > 0.2 {
+                    // Finish the recording→live handoff: land on the moment the
+                    // recording was showing, then catch up at 2x.
+                    if let Some(back) = self.pending_live_seek.take() {
+                        if back > 1.0 {
+                            self.player.seek_live_relative(-back);
+                        }
+                    }
                     if let Some(position) = self.resume_pending.take() {
                         self.player.seek(position, true);
                     }
@@ -3315,12 +3449,12 @@ impl App {
                 } else {
                     // DVR playback behaves like a replay, but without resume
                     // bookkeeping (the media is still a live stream).
-                    let upper = self
-                        .player
-                        .duration()
-                        .filter(|duration| *duration > 0.0)
-                        .unwrap_or(estimate)
-                        .max(1.0);
+                    let upper = effective_duration(
+                        self.player.duration().filter(|duration| *duration > 0.0),
+                        Some(estimate),
+                    )
+                    .unwrap_or(estimate)
+                    .max(1.0);
                     let page = self.page();
                     // 'really progressing' guard: a pending drag / re-seek
                     // restarts progress tracking so it can't fire early.
@@ -3333,7 +3467,14 @@ impl App {
                         return;
                     }
                     page.seek.adjustment().set_upper(upper);
-                    page.dur.set_text(&fmt::duration(upper));
+                    // Xtra-Kick style: while rewound show how far behind the
+                    // moving broadcast edge we are, not the total length.
+                    let behind = self
+                        .player
+                        .position()
+                        .map(|pos| proxy.behind_secs(pos))
+                        .unwrap_or(0.0);
+                    page.dur.set_text(&format!("-{}", fmt::duration(behind)));
                     if let Some(target) = page.pending_seek.get() {
                         let waited = page
                             .last_user_change
@@ -3353,7 +3494,17 @@ impl App {
                     }
                 }
             }
-            if self.phase.get() == Phase::Playing
+            // A seek starts with an empty cache; ignore that brief underrun so
+            // we don't drop to 1x before the handoff has caught up.
+            let hold = self
+                .catch_up_hold
+                .get()
+                .is_some_and(|instant| instant.elapsed().as_secs_f64() < 2.0);
+            if hold {
+                self.catch_up_hold.set(None);
+            }
+            if !hold
+                && self.phase.get() == Phase::Playing
                 && self.live_catch_up.get()
                 && self
                     .player
@@ -3637,7 +3788,7 @@ pub fn vod_subtitle(vod: &api::Vod) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_threshold, rewound_url, silence_allowed_for, timeshift_reached_live_edge, MediaKind};
+    use super::{auto_threshold, effective_duration, rewound_url, silence_allowed_for, timeshift_reached_live_edge, timeshift_reached_live_edge_effective, MediaKind, LIVE_EDGE_EPSILON_SECS};
 
     #[test]
     fn needs_enough_audio_samples() {
@@ -3694,6 +3845,46 @@ mod tests {
         assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(f64::NAN), Some(10.0), 1.5));
         // duration shorter than epsilon can't trigger
         assert!(!timeshift_reached_live_edge(true, false, false, false, true, Some(1.0), Some(1.0), 1.5));
+    }
+
+    #[test]
+    fn stale_mpv_duration_uses_proxy_estimate() {
+        // stale mpv duration 180s + proxy estimate 210s; effective=210, eps=1.5
+        let dur = Some(180.0);
+        let est = Some(210.0);
+        // position=200 -> NOT live
+        assert!(!timeshift_reached_live_edge_effective(true, false, false, false, true, Some(200.0), dur, est, 1.5));
+        // position=208.4 -> NOT live; position>=208.5 -> live
+        assert!(!timeshift_reached_live_edge_effective(true, false, false, false, true, Some(208.4), dur, est, 1.5));
+        assert!(timeshift_reached_live_edge_effective(true, false, false, false, true, Some(208.5), dur, est, 1.5));
+        assert!(timeshift_reached_live_edge_effective(true, false, false, false, true, Some(210.0), dur, est, 1.5));
+        // effective_duration combines correctly
+        assert_eq!(effective_duration(dur, est), Some(210.0));
+    }
+
+    #[test]
+    fn switches_before_the_recording_tail_runs_out_of_data() {
+        // Kick refreshes the ongoing recording roughly every 12-13s. Switching
+        // only at the very last second leaves playback stalled at an empty
+        // buffer through several refreshes, so leave a real window.
+        assert_eq!(LIVE_EDGE_EPSILON_SECS, 10.0);
+        let length = 25_139.8; // measured from a real ongoing Kick recording
+        let pos = length - 5.0;
+        assert!(timeshift_reached_live_edge(
+            true, false, false, false, true,
+            Some(pos), Some(length), LIVE_EDGE_EPSILON_SECS,
+        ));
+
+        // With the proxy's playlist-derived length the edge is reachable; a
+        // wall-clock estimate 20s past the real end made it unreachable.
+        assert!(timeshift_reached_live_edge_effective(
+            true, false, false, false, true,
+            Some(pos), Some(length), Some(length), LIVE_EDGE_EPSILON_SECS,
+        ));
+        assert!(!timeshift_reached_live_edge_effective(
+            true, false, false, false, true,
+            Some(length), Some(length), Some(length + 20.0), 1.5,
+        ));
     }
 
     #[test]

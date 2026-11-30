@@ -701,6 +701,13 @@ impl PlayerPage {
                         "Yayın yükleniyor…"
                     }
                 }
+                "Tamponlanıyor…" => {
+                    if english {
+                        "Buffering…"
+                    } else {
+                        "Tamponlanıyor…"
+                    }
+                }
                 "Yayın açılamadı" => {
                     if english {
                         "Could not open stream"

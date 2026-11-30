@@ -412,6 +412,12 @@ impl Player {
         }
     }
 
+    /// Current playback speed. Call `clear_silence()` first if you must not
+    /// observe a transient silence boost (10x).
+    pub fn speed(&self) -> f64 {
+        self.get_f64("speed").unwrap_or(1.0).clamp(0.25, 8.0)
+    }
+
     pub fn set_speed(&self, speed: f64) {
         let value = speed.clamp(0.25, 8.0);
         if self.silence_active.get() {
@@ -450,6 +456,13 @@ impl Player {
         self.get_f64("demuxer-cache-duration")
     }
 
+    /// True when playback is paused while mpv waits for more data. Unlike
+    /// `is_idle()`, this is true during a mid-stream underrun, which is exactly
+    /// when the UI needs to show a buffering indicator.
+    pub fn is_cache_stalled(&self) -> bool {
+        self.get_flag("paused-for-cache").unwrap_or(false)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.get_flag("pause").unwrap_or(false)
     }
@@ -473,6 +486,14 @@ impl Player {
     }
 
     pub fn seek_relative(&self, seconds: f64) {
+        let delta = format!("{seconds:.3}");
+        let _ = self.command(&["seek", &delta, "relative+exact"]);
+    }
+
+    /// Seek by `seconds` relative to the live edge (negative = into the past).
+    /// Needed after a recording→live handoff, where the live URL starts at the
+    /// edge but the recording was lagging behind wall-clock time.
+    pub fn seek_live_relative(&self, seconds: f64) {
         let delta = format!("{seconds:.3}");
         let _ = self.command(&["seek", &delta, "relative+exact"]);
     }
@@ -743,6 +764,10 @@ impl SharedPlayer {
     pub fn set_volume(&self, volume: f64) {
         self.get().set_volume(volume);
     }
+    pub fn speed(&self) -> f64 {
+        self.get().speed()
+    }
+
     pub fn set_speed(&self, speed: f64) {
         self.get().set_speed(speed);
     }
@@ -754,6 +779,9 @@ impl SharedPlayer {
     }
     pub fn cache_duration(&self) -> Option<f64> {
         self.get().cache_duration()
+    }
+    pub fn is_cache_stalled(&self) -> bool {
+        self.get().is_cache_stalled()
     }
     pub fn is_paused(&self) -> bool {
         self.get().is_paused()
@@ -772,6 +800,9 @@ impl SharedPlayer {
     }
     pub fn seek_relative(&self, seconds: f64) {
         self.get().seek_relative(seconds);
+    }
+    pub fn seek_live_relative(&self, seconds: f64) {
+        self.get().seek_live_relative(seconds);
     }
     pub fn audio_level_db(&self) -> Option<f64> {
         self.get().audio_level_db()

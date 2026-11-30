@@ -25,7 +25,7 @@ use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -48,8 +48,18 @@ pub struct DvrProxy {
     upstream_dir: String,
     upstream_master: String,
     stop: Arc<AtomicBool>,
-    /// Unix time when the recording started (the VOD's `created_at`).
+    /// Unix time when the recording started (the VOD's `created_at`). Only a
+    /// fallback: Kick's `created_at` can be ~15-30s ahead of the first segment,
+    /// so wall-clock time is not a reliable length for the growing recording.
     started_at: i64,
+    /// Length of the most recently fetched media playlist and when it was
+    /// fetched. The recording keeps growing between playlist refreshes, so the
+    /// usable edge is `seconds + (now - fetched_at)` (Xtra-Kick's model).
+    playlist: Arc<Mutex<Option<PlaylistLength>>>,
+    /// Wall-clock time (Unix seconds) of the recording's first segment, from
+    /// `#EXT-X-PROGRAM-DATE-TIME`. Maps a playback position to real time so the
+    /// player can land on the same moment when it hands off to live.
+    first_pdt: Arc<Mutex<Option<i64>>>,
     /// Once a media playlist has been seen while the recording is growing,
     /// keep stripping `#EXT-X-ENDLIST` for the proxy's whole lifetime so a
     /// transient upstream gap cannot re-add it and freeze mpv's refreshes.
@@ -73,17 +83,23 @@ impl DvrProxy {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
 
+        let playlist = Arc::new(Mutex::new(None));
+        let first_pdt = Arc::new(Mutex::new(None));
         let proxy = Arc::new(Self {
             addr,
             upstream_dir: parent_dir(master_url),
             upstream_master: master_url.to_string(),
             stop: Arc::new(AtomicBool::new(false)),
             started_at,
+            playlist: playlist.clone(),
+            first_pdt: first_pdt.clone(),
             live_latched: Arc::new(AtomicBool::new(false)),
         });
         let upstream = Upstream {
             dir: proxy.upstream_dir.clone(),
             master: proxy.upstream_master.clone(),
+            playlist,
+            first_pdt,
         };
         let stop = proxy.stop.clone();
         let live_latched = proxy.live_latched.clone();
@@ -99,10 +115,47 @@ impl DvrProxy {
         format!("http://{}/master.m3u8", self.addr)
     }
 
-    /// Approximate length of the recording (seconds since it started).
+    /// End of the seekable recording, in seconds from its start. The EVENT
+    /// playlist is only refreshed every few seconds, so the length measured at
+    /// fetch time is advanced by the time elapsed since then — exactly how
+    /// Xtra-Kick's timeline works. Without this the timeline stops between
+    /// refreshes while the broadcast keeps going.
     pub fn elapsed_secs(&self) -> f64 {
+        let measured = self
+            .playlist
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .filter(|entry| entry.seconds.is_finite() && entry.seconds > 0.0);
+        if let Some(entry) = measured {
+            return advancing_length(&entry, fmt::now_epoch());
+        }
         (fmt::now_epoch() - self.started_at).max(0) as f64
     }
+
+    /// How far playback at `position` is behind the estimated recording edge.
+    /// Unlike `lag_secs`, this measures the distance to the growing playlist's
+    /// end rather than wall-clock time, so a viewer held at a stale snapshot
+    /// still sees "behind live" increase while waiting for a refresh.
+    pub fn behind_secs(&self, position: f64) -> f64 {
+        (self.elapsed_secs() - position).max(0.0)
+    }
+
+    /// How far behind the live edge the content at `position` is, in seconds.
+    /// The low-latency live edge sits close to wall-clock time, while a segment
+    /// played at `position` was recorded at `first_pdt + position`. Used for a
+    /// seamless handoff: seek back by this much after switching to live instead
+    /// of skipping the gap.
+    pub fn lag_secs(&self, position: f64) -> Option<f64> {
+        let first = self.first_pdt.lock().ok().and_then(|guard| *guard)?;
+        wall_lag(fmt::now_epoch(), first, position)
+    }
+}
+
+/// Pure version of [`DvrProxy::lag_secs`], for testing the mapping.
+fn wall_lag(now: i64, first_pdt: i64, position: f64) -> Option<f64> {
+    let lag = now as f64 - (first_pdt as f64 + position);
+    (lag.is_finite() && lag >= 0.0).then_some(lag)
 }
 
 impl Drop for DvrProxy {
@@ -113,10 +166,28 @@ impl Drop for DvrProxy {
     }
 }
 
+/// A media playlist length measured at a point in time.
+#[derive(Clone, Copy, Debug)]
+struct PlaylistLength {
+    seconds: f64,
+    fetched_at: i64,
+}
+
+/// The recording keeps growing between playlist refreshes: advance the measured
+/// length by the time elapsed since it was fetched.
+fn advancing_length(entry: &PlaylistLength, now: i64) -> f64 {
+    let grown = (now - entry.fetched_at).max(0) as f64;
+    entry.seconds + grown
+}
+
 #[derive(Clone)]
 struct Upstream {
     dir: String,
     master: String,
+    /// Updated whenever a media playlist is served; shared with the proxy so
+    /// `elapsed_secs()` can report the real, still-growing end.
+    playlist: Arc<Mutex<Option<PlaylistLength>>>,
+    first_pdt: Arc<Mutex<Option<i64>>>,
 }
 
 /// HTTP accept loop. Each connection gets its own thread: mpv keeps a playlist
@@ -220,6 +291,20 @@ fn route(
         let media_url = format!("{}{quality}/playlist.m3u8", upstream.dir);
         return match fetch_text_retry(&media_url) {
             Ok(text) => {
+                if let Some(length) = playlist_duration(&text) {
+                    let entry = PlaylistLength {
+                        seconds: length,
+                        fetched_at: fmt::now_epoch(),
+                    };
+                    if let Ok(mut guard) = upstream.playlist.lock() {
+                        *guard = Some(entry);
+                    }
+                }
+                if let Some(stamp) = first_program_date(&text) {
+                    if let Ok(mut guard) = upstream.first_pdt.lock() {
+                        *guard = Some(stamp);
+                    }
+                }
                 let fresh = playlist_is_live(&text, fmt::now_epoch());
                 // Latch 'live' once: a transient >90s TDTG gap must not re-add
                 // ENDLIST and freeze mpv's playlist refreshes.
@@ -241,6 +326,43 @@ fn route(
     }
 
     (404, TEXT, b"not found".to_vec())
+}
+
+/// Total duration of a media playlist. Kick's IVS VOD reports it directly as
+/// `#EXT-X-TWITCH-TOTAL-SECS`; fall back to summing `#EXTINF` values. Both give
+/// the real end of the recording, unlike `now - created_at`.
+fn playlist_duration(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        if let Some(value) = line
+            .trim()
+            .strip_prefix("#EXT-X-TWITCH-TOTAL-SECS:")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+        {
+            if value.is_finite() && value > 0.0 {
+                return Some(value);
+            }
+        }
+    }
+    let mut total = 0.0;
+    let mut segments = 0;
+    for line in text.lines() {
+        let Some(value) = line.trim().strip_prefix("#EXTINF:") else {
+            continue;
+        };
+        let Some(seconds) = value
+            .split(',')
+            .next()
+            .and_then(|part| part.trim().parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if !seconds.is_finite() || seconds < 0.0 {
+            continue;
+        }
+        total += seconds;
+        segments += 1;
+    }
+    (segments > 0 && total > 0.0).then_some(total)
 }
 
 /// Fetches `url`, retrying once after a short pause so a single transient
@@ -421,6 +543,20 @@ fn last_freshness_stamp(text: &str) -> Option<i64> {
     tdtg_epoch(text).or_else(|| last_program_date(text))
 }
 
+/// Timestamp of the first `#EXT-X-PROGRAM-DATE-TIME`, as Unix time. This is the
+/// recording's timeline origin; adding a playback position to it gives the real
+/// time at which that frame was broadcast.
+fn first_program_date(text: &str) -> Option<i64> {
+    for line in text.lines() {
+        if let Some(value) = line.trim().strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+            if let Some(stamp) = fmt::parse_utc(value.trim()) {
+                return Some(stamp);
+            }
+        }
+    }
+    None
+}
+
 /// Timestamp of the last `#EXT-X-PROGRAM-DATE-TIME`, as Unix time.
 fn last_program_date(text: &str) -> Option<i64> {
     let mut last = None;
@@ -492,6 +628,42 @@ mod tests {
 
         let slow = "#EXTM3U\n#EXT-X-TARGETDURATION:120\n";
         assert!(rewrite_media_playlist(slow, BASE, true).contains("#EXT-X-TARGETDURATION:30"));
+    }
+
+    #[test]
+    fn maps_a_recording_position_to_its_live_lag() {
+        let text = "#EXTM3U\n\
+                    #EXT-X-PROGRAM-DATE-TIME:2027-01-15T08:00:00\n\
+                    #EXTINF:10.0,\n0.ts\n";
+        let first = first_program_date(text);
+        assert_eq!(first, fmt::parse_utc("2027-01-15T08:00:00"));
+        let first = first.unwrap();
+        // The frame at position 100 was broadcast at first+100; now is +130.
+        assert_eq!(wall_lag(first + 130, first, 100.0), Some(30.0));
+        assert_eq!(wall_lag(first + 90, first, 100.0), None);
+    }
+
+    #[test]
+    fn reads_the_playlists_total_length() {
+        assert_eq!(playlist_duration(&playlist(true)), Some(25.0));
+        assert_eq!(playlist_duration("#EXTM3U\n#EXTINF:2.5,\n0.ts\n"), Some(2.5));
+        assert_eq!(playlist_duration("#EXTM3U\n"), None);
+        // Kick's IVS VOD publishes the length directly; prefer that.
+        let kick = "#EXTM3U\n#EXT-X-TWITCH-TOTAL-SECS:24721.630\n\
+                    #EXTINF:10.0,\n0.ts\n";
+        assert_eq!(playlist_duration(kick), Some(24721.63));
+    }
+
+    #[test]
+    fn edge_advances_between_playlist_refreshes() {
+        let now = 1_800_000_000;
+        let entry = PlaylistLength {
+            seconds: 100.0,
+            fetched_at: now - 30,
+        };
+        // The playlist said 100s 30s ago; the recording is now ~130s long.
+        assert_eq!(advancing_length(&entry, now), 130.0);
+        assert_eq!(advancing_length(&entry, now - 100), 100.0);
     }
 
     #[test]
@@ -644,6 +816,24 @@ mod tests {
         assert!(!served_media.contains("#EXT-X-ENDLIST"));
         assert!(served_media.contains("/abc/media/hls/480p30/0.ts"));
         assert!(served_media.starts_with("#EXTM3U"));
+
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn elapsed_secs_uses_the_real_playlist_length() {
+        let (master, stop) = mock_origin();
+        // Start long ago so the wall-clock fallback would be huge.
+        let proxy = DvrProxy::start(&master, fmt::now_epoch() - 3600).unwrap();
+        assert!(proxy.elapsed_secs() > 3500.0);
+
+        let served = http_get(&format!("http://{}/480p30/playlist.m3u8", proxy.addr));
+        assert!(served.starts_with("#EXTM3U"));
+        // The mock media playlist has two 12.5s segments; the estimated edge
+        // then advances in real time from that measured length.
+        let edge = proxy.elapsed_secs();
+        assert!((25.0..=26.0).contains(&edge), "unexpected edge: {edge}");
+        assert_eq!(proxy.behind_secs(edge - 5.0), 5.0);
 
         stop.store(true, Ordering::Relaxed);
     }

@@ -215,10 +215,11 @@ impl Vod {
     }
 
     /// True for the still-running recording Kick writes while a channel is
-    /// live. That recording is what Kick's own web player rewinds.
+    /// live. Kick exposes it as the first `is_live` VOD that has a `source`;
+    /// `duration` is unreliable (0, missing, or already filled in), so it is
+    /// deliberately not part of the check.
     pub fn is_recording(&self) -> bool {
-        self.url().is_some()
-            && (self.duration == Some(0) || (self.is_live && self.duration.is_none()))
+        self.is_live && self.url().is_some()
     }
 
     /// Unix time of `created_at` (UTC), when Kick reports it.
@@ -466,11 +467,12 @@ mod tests {
         );
     }
 
-    fn vod(id: u64, duration: Option<u64>, created: &str) -> Vod {
+    fn vod(id: u64, duration: Option<u64>, created: &str, live: bool) -> Vod {
         Vod {
             id: Some(id),
             duration,
             created_at: Some(created.into()),
+            is_live: live,
             source: Some(format!(
                 "https://stream.kick.com/{id}/media/hls/master.m3u8"
             )),
@@ -480,26 +482,29 @@ mod tests {
 
     #[test]
     fn recognises_the_ongoing_recording() {
-        assert!(vod(1, Some(0), "2026-11-29 12:00:00").is_recording());
-        assert!(!vod(2, Some(3_600_000), "2026-11-29 12:00:00").is_recording());
-        // Some API responses omit the duration while the stream is running.
-        let mut live = vod(3, None, "2026-11-29 12:00:00");
-        live.is_live = true;
-        assert!(live.is_recording());
-        // ... but a VOD without a duration is not a recording.
-        let mut broken = vod(4, None, "2026-11-29 12:00:00");
-        broken.is_live = false;
-        assert!(!broken.is_recording());
+        // Kick marks the running broadcast's VOD with is_live. Duration can be
+        // 0, missing, or already non-zero — none of it matters.
+        assert!(vod(1, Some(0), "2026-11-29 12:00:00", true).is_recording());
+        assert!(vod(2, Some(3_600_000), "2026-11-29 12:00:00", true).is_recording());
+        assert!(vod(3, None, "2026-11-29 12:00:00", true).is_recording());
+        // A finished replay never counts, even with a usable source URL.
+        assert!(!vod(4, Some(0), "2026-11-29 12:00:00", false).is_recording());
+        // Neither does a live VOD without a playlist.
+        let mut no_source = vod(5, Some(0), "2026-11-29 12:00:00", true);
+        no_source.source = None;
+        assert!(!no_source.is_recording());
     }
 
     #[test]
     fn picks_the_newest_recording() {
         let list = vec![
-            vod(1, Some(3_600_000), "2026-11-29 10:00:00"),
-            vod(2, Some(0), "2026-11-29 12:00:00"),
-            vod(3, Some(0), "2026-11-28 12:00:00"),
+            vod(1, Some(3_600_000), "2026-11-29 10:00:00", false),
+            vod(2, Some(0), "2026-11-29 12:00:00", true),
+            vod(3, Some(0), "2026-11-28 12:00:00", true),
         ];
         assert_eq!(pick_recording(list).and_then(|vod| vod.id), Some(2));
-        assert!(pick_recording(vec![vod(4, Some(3_600_000), "2026-11-29 10:00:00")]).is_none());
+        assert!(
+            pick_recording(vec![vod(4, Some(3_600_000), "2026-11-29 10:00:00", false)]).is_none()
+        );
     }
 }
