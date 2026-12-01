@@ -13,6 +13,12 @@ pub const UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const BASE: &str = "https://kick.com";
+/// Kick's web player API. `https://kick.com/api/v1` does not exist; the web
+/// player uses `https://web.kick.com/api/v1` for the playback endpoints.
+const WEB_V1: &str = "https://web.kick.com/api/v1";
+/// Body the web player sends to `stream/{id}/playback`. Kick ignores it, but
+/// it expects the fields to be present.
+const PLAYBACK_BODY: &str = r#"{"video_player":{"player":{}},"video_session":{},"user_session":{"non_personalised_ads":true}}"#;
 
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -54,6 +60,26 @@ pub(crate) fn get_text(url: &str) -> Result<String> {
     Ok(request(url)?.into_string()?)
 }
 
+/// POST `body` as JSON to `url`, with the same Kick headers as `request`.
+fn post_json(url: &str, body: &str) -> Result<String> {
+    match agent()
+        .post(url)
+        .set("Accept", "application/json, text/plain, */*")
+        .set("Content-Type", "application/json")
+        .set("Referer", "https://kick.com/")
+        .set("Origin", "https://kick.com")
+        .send_string(body)
+    {
+        Ok(r) => Ok(r.into_string()?),
+        Err(ureq::Error::Status(404, _)) => bail!("not found (404)"),
+        Err(ureq::Error::Status(429, _)) => {
+            bail!("Kick rate limit reached (429), please wait a moment and try again")
+        }
+        Err(ureq::Error::Status(code, _)) => bail!("Kick API error (HTTP {code})"),
+        Err(ureq::Error::Transport(t)) => bail!("connection error: {t}"),
+    }
+}
+
 /// Like `get_text`, but with an overall time bound so a hung upstream cannot
 /// stall a local proxy request. `timeout` caps connect, read and total time.
 pub(crate) fn get_text_with_timeout(url: &str, timeout: Duration) -> Result<String> {
@@ -89,6 +115,8 @@ pub fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
 
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Channel {
+    #[serde(default)]
+    pub id: Option<u64>,
     #[serde(default)]
     pub slug: String,
     #[serde(default)]
@@ -131,6 +159,8 @@ pub struct User {
 pub struct Vod {
     #[serde(default)]
     pub id: Option<u64>,
+    #[serde(default)]
+    pub channel_id: Option<u64>,
     #[serde(default)]
     pub slug: Option<String>,
     #[serde(default)]
@@ -258,16 +288,86 @@ pub fn vods(slug: &str) -> Result<Vec<Vod>> {
 ///
 /// Kick's web player rewinds a live stream by playing this recording instead of
 /// the low-latency live playlist. While the channel is live the entry is the
-/// newest item of the channel's VOD list and has `duration == 0`.
+/// newest item of the channel's VOD list.
+///
+/// Kick used to put the HLS master in the VOD's `source` field, but that field
+/// is now empty. When `source` is empty we resolve the recording exactly like
+/// Kick's web player: find the live VOD id in the v1 channel videos list, then
+/// `POST /api/v1/stream/{id}/playback` and use `playback_url.vod` (falling back
+/// to `playback_url.dvr`).
 pub fn ongoing_recording(slug: &str) -> Option<Vod> {
-    pick_recording(vods(slug).ok()?)
+    let slug = slug.trim().trim_start_matches('@').to_lowercase();
+    let list = vods(&slug).ok()?;
+    let mut recording = pick_recording(list)?;
+
+    // Keep the old direct path when Kick still fills `source`.
+    if recording.url().is_some() {
+        return Some(recording);
+    }
+
+    let channel_id = recording
+        .channel_id
+        .or_else(|| channel(&slug).ok().and_then(|ch| ch.id))?;
+    let playback_id = live_vod_playback_id(&channel_id.to_string())?;
+    let url = resolve_vod_playback_url(&playback_id)?;
+    recording.source = Some(url);
+    Some(recording)
 }
 
 /// Newest ongoing recording in a VOD list. Split out for unit tests.
 fn pick_recording(list: Vec<Vod>) -> Option<Vod> {
     list.into_iter()
-        .filter(Vod::is_recording)
+        .filter(|vod| vod.is_live)
         .max_by_key(|vod| vod.created_epoch().unwrap_or(0))
+}
+
+/// Playback id of the broadcast currently on air, from Kick's v1 videos list.
+///
+/// The v1 `id` is a string UUID; the numeric v2 `id` and `video.uuid` are not
+/// accepted by `stream/{id}/playback`. Only the `web.kick.com/api/v1` list is
+/// queried here.
+fn live_vod_playback_id(channel_id: &str) -> Option<String> {
+    let url = format!("{WEB_V1}/channels/{channel_id}/videos");
+    let text = get_text(&url).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    live_vod_playback_id_from_json(&value)
+}
+
+fn live_vod_playback_id_from_json(value: &serde_json::Value) -> Option<String> {
+    let data = value.get("data")?.as_array()?;
+    data.iter()
+        .find(|item| {
+            item.get("is_live")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .and_then(|item| item.get("id"))
+        .and_then(json_string)
+}
+
+/// Signed VOD manifest for a live recording. `vod` is the EVENT playlist for a
+/// still-growing stream; `dvr` is the fallback recording. Both are HLS masters
+/// the local DVR proxy can rewrite.
+fn resolve_vod_playback_url(playback_id: &str) -> Option<String> {
+    let url = format!("{WEB_V1}/stream/{playback_id}/playback");
+    let text = post_json(&url, PLAYBACK_BODY).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    playback_url_from_json(&value)
+}
+
+fn playback_url_from_json(value: &serde_json::Value) -> Option<String> {
+    let urls = value.get("playback_url")?.as_object()?;
+    ["vod", "dvr"]
+        .into_iter()
+        .find_map(|key| urls.get(key).and_then(json_string))
+}
+
+fn json_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// Finds a single replay in the channel's VOD list (when a VOD link is pasted).
@@ -505,6 +605,50 @@ mod tests {
         assert_eq!(pick_recording(list).and_then(|vod| vod.id), Some(2));
         assert!(
             pick_recording(vec![vod(4, Some(3_600_000), "2026-11-29 10:00:00", false)]).is_none()
+        );
+    }
+
+    #[test]
+    fn picks_live_recording_even_when_source_is_empty() {
+        // Kick now sends `"source": ""`; `ongoing_recording` resolves the
+        // playlist separately. The recording must still be found.
+        let mut live = vod(2, Some(0), "2026-11-29 12:00:00", true);
+        live.source = Some(String::new());
+        assert!(!live.is_recording());
+        let picked = pick_recording(vec![live]);
+        assert_eq!(picked.and_then(|vod| vod.id), Some(2));
+    }
+
+    #[test]
+    fn reads_v1_live_video_id_and_playback_urls() {
+        let v1 = serde_json::json!({
+            "data": [
+                {"id": "old", "is_live": false},
+                {"id": "01a22e69-2b30-77b4-bd96-cf08a2bb583a", "is_live": true}
+            ]
+        });
+        assert_eq!(
+            live_vod_playback_id_from_json(&v1).as_deref(),
+            Some("01a22e69-2b30-77b4-bd96-cf08a2bb583a")
+        );
+
+        let playback = serde_json::json!({
+            "playback_url": {
+                "vod": "https://stream.kick.com/x/media/hls/master.m3u8",
+                "dvr": "https://stream.kick.com/x/dvr/master.m3u8"
+            }
+        });
+        assert_eq!(
+            playback_url_from_json(&playback).as_deref(),
+            Some("https://stream.kick.com/x/media/hls/master.m3u8")
+        );
+
+        let dvr_only = serde_json::json!({
+            "playback_url": {"vod": "", "dvr": "https://stream.kick.com/x/dvr/master.m3u8"}
+        });
+        assert_eq!(
+            playback_url_from_json(&dvr_only).as_deref(),
+            Some("https://stream.kick.com/x/dvr/master.m3u8")
         );
     }
 }
