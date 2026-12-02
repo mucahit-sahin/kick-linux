@@ -259,38 +259,41 @@ fn rewrite_master(text: &str, base: &str, addr: &str) -> String {
     out
 }
 
-/// Drops the ad segment group at the start of a media playlist. The content
-/// begins at the first `EXT-X-DISCONTINUITY` that follows actual segments.
-fn strip_ad(text: &str, base: &str) -> String {
+/// Lines occupied by the pre-roll ad: from the first segment tag up to (but
+/// not including) the `EXT-X-DISCONTINUITY` that precedes the real content.
+/// Shared with the downloader so offline replays are ad-free too.
+pub fn ad_range(text: &str) -> Option<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(first_inf) = lines.iter().position(|line| line.trim().starts_with("#EXTINF:")) else {
-        return rewrite_all(&lines, base);
-    };
-
+    let first_inf = lines
+        .iter()
+        .position(|line| line.trim().starts_with("#EXTINF:"))?;
     let mut segments = 0;
-    let mut cut = None;
     for (index, line) in lines.iter().enumerate().skip(first_inf) {
         let line = line.trim();
         if line.starts_with("#EXTINF:") {
             segments += 1;
         } else if line == "#EXT-X-DISCONTINUITY" && segments > 0 {
-            cut = Some(index);
-            break;
+            return Some((first_inf, index));
         }
     }
+    None
+}
 
-    let Some(cut) = cut else {
+/// Drops the ad segment group at the start of a media playlist. The content
+/// begins at the first `EXT-X-DISCONTINUITY` that follows actual segments.
+fn strip_ad(text: &str, base: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some((first_inf, cut)) = ad_range(text) else {
         return rewrite_all(&lines, base);
     };
 
     let mut out = String::with_capacity(text.len());
-    // Playlist tags before the first segment (version, target duration, ...).
-    for line in &lines[..first_inf] {
-        out.push_str(line.trim_end_matches('\r'));
-        out.push('\n');
-    }
-    out.push_str("#EXT-X-DISCONTINUITY\n");
-    for line in &lines[cut + 1..] {
+    // Playlist tags before the first segment (version, target duration, ...),
+    // then the discontinuity and everything from the real recording onward.
+    for line in lines[..first_inf]
+        .iter()
+        .chain(lines[cut..].iter())
+    {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             out.push('\n');

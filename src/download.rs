@@ -7,7 +7,7 @@
 //!
 //! No external tools (ffmpeg/yt-dlp) are required.
 
-use crate::{api, config};
+use crate::{api, config, vod};
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -255,6 +255,7 @@ fn download_asset(asset: &Asset, dir: &Path) -> Result<u64> {
 
 /// Rewrites an HLS playlist so that every referenced resource points at a
 /// local file, and returns the list of resources that must be downloaded.
+/// Kick's pre-roll ad segments are skipped, matching online playback.
 /// Pure function so the parsing can be unit tested without network access.
 fn build_playlist(text: &str, base: &str) -> (String, Vec<Asset>) {
     let mut out: Vec<String> = Vec::new();
@@ -263,8 +264,14 @@ fn build_playlist(text: &str, base: &str) -> (String, Vec<Asset>) {
     let mut segment_index = 0usize;
     let mut map_index = 0usize;
     let mut key_index = 0usize;
+    let ad_range = vod::ad_range(text);
 
-    for raw in text.lines() {
+    for (index, raw) in text.lines().enumerate() {
+        if let Some((start, end)) = ad_range {
+            if index >= start && index < end {
+                continue;
+            }
+        }
         let line = raw.trim_end_matches('\r');
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -370,6 +377,20 @@ mod tests {
         assert!(playlist.contains("#EXTINF:4.0,\nseg_00000.ts"));
         assert!(playlist.contains("\nseg_00001.ts\n"));
         assert!(playlist.starts_with("#EXTM3U\n"));
+        assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
+    }
+
+    #[test]
+    fn skips_the_pre_roll_ad() {
+        let text = "#EXTM3U\n#EXT-X-DISCONTINUITY\n\
+            #EXTINF:2.0,\nad/0.ts\n#EXTINF:2.0,\nad/1.ts\n\
+            #EXT-X-DISCONTINUITY\n\
+            #EXTINF:10.0,\ncontent/0.ts\n#EXT-X-ENDLIST\n";
+        let (playlist, assets) = build_playlist(text, "https://cdn.example.com/vod/list.m3u8");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].url, "https://cdn.example.com/vod/content/0.ts");
+        assert!(!playlist.contains("ad/"));
+        assert!(playlist.contains("#EXTINF:10.0,\nseg_00000.ts"));
         assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
     }
 
