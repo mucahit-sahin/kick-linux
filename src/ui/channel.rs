@@ -170,16 +170,16 @@ pub fn render(app: &Rc<App>) {
 
         let last_vod = app.current_vods.borrow().first().cloned();
         if let Some(vod) = last_vod {
-            if vod.url().is_some() {
-                let replay = gtk::Button::with_label(app.text("Son tekrarı izle", "Watch latest replay"));
-                replay.set_halign(gtk::Align::Start);
-                replay.set_margin_top(4);
-                {
-                    let a = app.clone();
-                    replay.connect_clicked(move |_| a.play_vod(vod.clone()));
-                }
-                inner.append(&replay);
+            // The playback URL is resolved when the replay is opened; Kick no
+            // longer puts it in the VOD list.
+            let replay = gtk::Button::with_label(app.text("Son tekrarı izle", "Watch latest replay"));
+            replay.set_halign(gtk::Align::Start);
+            replay.set_margin_top(4);
+            {
+                let a = app.clone();
+                replay.connect_clicked(move |_| a.play_vod(vod.clone()));
             }
+            inner.append(&replay);
         }
     }
     container.append(&card);
@@ -266,9 +266,6 @@ pub fn render(app: &Rc<App>) {
             let playable = vod.clone();
             play.connect_clicked(move |_| a.play_vod(playable.clone()));
         }
-        if vod.url().is_none() {
-            play.set_sensitive(false);
-        }
 
         let texts = gtk::Box::new(gtk::Orientation::Vertical, 3);
         texts.set_hexpand(true);
@@ -330,9 +327,6 @@ pub fn render(app: &Rc<App>) {
             let a = app.clone();
             let downloadable = vod.clone();
             download.connect_clicked(move |_| a.download_vod(downloadable.clone()));
-        }
-        if vod.url().is_none() {
-            download.set_sensitive(false);
         }
 
         content.append(&play);

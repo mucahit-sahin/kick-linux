@@ -245,11 +245,11 @@ impl Vod {
     }
 
     /// True for the still-running recording Kick writes while a channel is
-    /// live. Kick exposes it as the first `is_live` VOD that has a `source`;
-    /// `duration` is unreliable (0, missing, or already filled in), so it is
-    /// deliberately not part of the check.
+    /// live. Kick marks it with `is_live`; the `source` is now empty and the
+    /// `duration` unreliable (0, missing, or already filled in), so neither is
+    /// part of the check.
     pub fn is_recording(&self) -> bool {
-        self.is_live && self.url().is_some()
+        self.is_live
     }
 
     /// Unix time of `created_at` (UTC), when Kick reports it.
@@ -370,15 +370,82 @@ fn json_string(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// The v1 video list for a channel, used to map a v2 replay onto the playback
+/// id the signed playback endpoint expects.
+fn v1_videos(channel_id: &str) -> Option<Vec<serde_json::Value>> {
+    let url = format!("{WEB_V1}/channels/{channel_id}/videos");
+    let text = get_text(&url).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("data")?.as_array().cloned()
+}
+
+/// Maps a v2 replay to the UUID of the same broadcast in the v1 video list.
+/// The two APIs use different ids, but share the title and start time (the v2
+/// `created_at` is a few seconds after the v1 `start_time`).
+fn replay_playback_id(vod: &Vod, videos: &[serde_json::Value]) -> Option<String> {
+    let title = vod.session_title.as_deref();
+    let created = vod.created_epoch();
+    videos
+        .iter()
+        .filter(|item| {
+            !item
+                .get("is_live")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .filter_map(|item| {
+            let id = item.get("id").and_then(json_string)?;
+            let same_title = item
+                .get("title")
+                .and_then(json_string)
+                .is_some_and(|value| Some(value.as_str()) == title);
+            let diff = created.and_then(|created| {
+                item.get("start_time")
+                    .and_then(json_string)
+                    .and_then(|value| fmt::parse_utc(&value))
+                    .map(|start| created.saturating_sub(start).abs())
+            });
+            if !same_title && !diff.is_some_and(|diff| diff <= 300) {
+                return None;
+            }
+            // Exact title first, then the closest start time.
+            Some((!same_title, diff.unwrap_or(i64::MAX), id))
+        })
+        .min_by_key(|(not_title, diff, _)| (*not_title, *diff))
+        .map(|(_, _, id)| id)
+}
+
+/// Fills in a playable URL for a replay. Kick now leaves the v2 `source` field
+/// empty, so resolve the signed manifest the same way its web player does.
+/// Keeps the listing fast: callers resolve only the replay they want to play
+/// or download. Returns `None` when no matching broadcast or manifest exists.
+pub fn resolve_vod(vod: &Vod, channel_slug: Option<&str>) -> Option<Vod> {
+    if vod.url().is_some() {
+        return Some(vod.clone());
+    }
+    let channel_id = vod
+        .channel_id
+        .or_else(|| channel(channel_slug?).ok().and_then(|ch| ch.id))?;
+    let videos = v1_videos(&channel_id.to_string())?;
+    let playback_id = replay_playback_id(vod, &videos)?;
+    let url = resolve_vod_playback_url(&playback_id)?;
+    let mut resolved = vod.clone();
+    resolved.source = Some(url);
+    Some(resolved)
+}
+
 /// Finds a single replay in the channel's VOD list (when a VOD link is pasted).
 pub fn find_vod(slug: &str, video: &str) -> Result<Vod> {
-    let list = vods(slug)?;
-    list.into_iter()
+    let slug = slug.trim().trim_start_matches('@').to_lowercase();
+    let list = vods(&slug)?;
+    let found = list
+        .into_iter()
         .find(|v| {
             v.slug.as_deref() == Some(video)
                 || v.id.map(|id| id.to_string()) == Some(video.to_string())
         })
-        .ok_or_else(|| anyhow!("Replay not found (the channel may have disabled VODs)"))
+        .ok_or_else(|| anyhow!("Replay not found (the channel may have disabled VODs)"))?;
+    Ok(resolve_vod(&found, Some(&slug)).unwrap_or(found))
 }
 
 #[derive(Clone, Debug)]
@@ -589,10 +656,10 @@ mod tests {
         assert!(vod(3, None, "2026-11-29 12:00:00", true).is_recording());
         // A finished replay never counts, even with a usable source URL.
         assert!(!vod(4, Some(0), "2026-11-29 12:00:00", false).is_recording());
-        // Neither does a live VOD without a playlist.
+        // `source` is empty for every VOD now; a live one is still the recording.
         let mut no_source = vod(5, Some(0), "2026-11-29 12:00:00", true);
         no_source.source = None;
-        assert!(!no_source.is_recording());
+        assert!(no_source.is_recording());
     }
 
     #[test]
@@ -614,7 +681,7 @@ mod tests {
         // playlist separately. The recording must still be found.
         let mut live = vod(2, Some(0), "2026-11-29 12:00:00", true);
         live.source = Some(String::new());
-        assert!(!live.is_recording());
+        assert!(live.is_recording());
         let picked = pick_recording(vec![live]);
         assert_eq!(picked.and_then(|vod| vod.id), Some(2));
     }
@@ -650,5 +717,36 @@ mod tests {
             playback_url_from_json(&dvr_only).as_deref(),
             Some("https://stream.kick.com/x/dvr/master.m3u8")
         );
+    }
+
+    #[test]
+    fn matches_a_replay_to_its_v1_playback_id() {
+        let videos = serde_json::json!([
+            {"id": "live-id", "is_live": true, "title": "Hello", "start_time": "2026-11-29T12:30:00Z"},
+            {"id": "other-id", "is_live": false, "title": "Different", "start_time": "2026-11-29T12:00:09Z"},
+            {"id": "replay-id", "is_live": false, "title": "Hello", "start_time": "2026-11-29T12:00:04Z"},
+        ]);
+        let data = videos.as_array().unwrap();
+
+        let mut replay = vod(1, Some(3600_000), "2026-11-29 12:00:10", false);
+        replay.session_title = Some("Hello".into());
+        // A slightly closer but differently titled entry must not win, and the
+        // still-running broadcast is never a replay candidate.
+        assert_eq!(
+            replay_playback_id(&replay, data).as_deref(),
+            Some("replay-id")
+        );
+
+        // Without a title match, a nearby start time is enough.
+        replay.session_title = Some("Renamed".into());
+        assert_eq!(
+            replay_playback_id(&replay, data).as_deref(),
+            Some("other-id")
+        );
+
+        // No title match and nothing near the start time: no playback id.
+        replay.session_title = None;
+        replay.created_at = Some("2026-11-28 12:00:10".into());
+        assert!(replay_playback_id(&replay, data).is_none());
     }
 }

@@ -1586,23 +1586,32 @@ impl App {
 
     /// Fetches the available qualities of a replay and lets the user pick one.
     pub fn download_vod(self: &Rc<Self>, vod: api::Vod) {
-        let Some(master) = vod.url().map(str::to_string) else {
-            self.toast(self.text(
-                "Bu tekrarın oynatma bağlantısı yok",
-                "This replay has no playable URL",
-            ));
-            return;
-        };
         let (slug, name) = self
             .current_channel
             .borrow()
             .as_ref()
             .map(|ch| (ch.slug.clone(), ch.display_name().to_string()))
             .unwrap_or_default();
+        let lookup = slug.clone();
         let a = self.clone();
         spawn_task(
-            move || api::hls_variants(&master).unwrap_or_default(),
-            move |variants| a.show_quality_picker(vod, variants, slug, name),
+            move || {
+                let lookup = (!lookup.is_empty()).then_some(lookup.as_str());
+                let vod = api::resolve_vod(&vod, lookup)?;
+                let master = vod.url()?.to_string();
+                let variants = api::hls_variants(&master).unwrap_or_default();
+                Some((vod, variants))
+            },
+            move |resolved| {
+                let Some((vod, variants)) = resolved else {
+                    a.toast(a.text(
+                        "Tekrarın oynatma bağlantısı alınamadı",
+                        "Could not get a playable URL for this replay",
+                    ));
+                    return;
+                };
+                a.show_quality_picker(vod, variants, slug, name);
+            },
         );
     }
 
@@ -1928,14 +1937,32 @@ impl App {
     }
 
     pub fn play_vod(self: &Rc<Self>, vod: api::Vod) {
-        if self.current_channel.borrow().is_none() {
+        let Some(slug) = self
+            .current_channel
+            .borrow()
+            .as_ref()
+            .map(|ch| ch.slug.clone())
+        else {
             return;
-        }
+        };
+        // Kick no longer ships a playable URL in the replay list. Resolve the
+        // signed manifest in the background, then start playback on the UI loop.
+        let lookup = slug.clone();
+        let a = self.clone();
+        spawn_task(
+            move || api::resolve_vod(&vod, Some(&lookup)),
+            move |resolved| match resolved {
+                Some(vod) => a.start_vod(vod, slug.clone()),
+                None => a.toast(a.text(
+                    "Tekrarın oynatma bağlantısı alınamadı",
+                    "Could not get a playable URL for this replay",
+                )),
+            },
+        );
+    }
+
+    fn start_vod(self: &Rc<Self>, vod: api::Vod, slug: String) {
         let Some(url) = vod.url().map(|u| u.to_string()) else {
-            self.toast(self.text(
-                "Bu tekrarın oynatma bağlantısı yok",
-                "This replay has no playable URL",
-            ));
             return;
         };
         let start = self
@@ -1947,11 +1974,7 @@ impl App {
             .unwrap_or(0.0);
         let media = Media {
             kind: MediaKind::Vod,
-            slug: self
-                .current_channel
-                .borrow()
-                .as_ref()
-                .map(|ch| ch.slug.clone()),
+            slug: Some(slug),
             title: vod.title().to_string(),
             subtitle: vod_subtitle(&vod),
             master: url.clone(),
