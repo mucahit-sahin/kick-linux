@@ -6,7 +6,7 @@ pub mod home;
 pub mod multi;
 pub mod player;
 
-use crate::{api, config, discord, download, dvr, fmt, mpv};
+use crate::{api, config, discord, download, dvr, fmt, mpv, vod};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -89,6 +89,8 @@ pub struct Media {
     /// Lifetime is tied to this `Media` (`Arc` shared with the page/player and
     /// copied on move; proxy shuts down when the last holder drops it).
     pub dvr: Option<std::sync::Arc<dvr::DvrProxy>>,
+    /// Local proxy serving the replay playlist without its pre-roll ad.
+    pub vod: Option<std::sync::Arc<vod::VodProxy>>,
 }
 
 impl Media {
@@ -1851,7 +1853,7 @@ impl App {
             duration: item.duration,
             start: item.position,
             download_id: Some(item.id.clone()),
-        dvr: None,
+        dvr: None, vod: None,
         };
         self.play_media(media, "downloads");
     }
@@ -1918,7 +1920,7 @@ impl App {
                                 duration: None,
                                 start: 0.0,
                                 download_id: None,
-                                dvr: None,
+                                dvr: None, vod: None,
                             };
                             a.play_media(media, "channel");
                         }
@@ -1950,9 +1952,16 @@ impl App {
         let lookup = slug.clone();
         let a = self.clone();
         spawn_task(
-            move || api::resolve_vod(&vod, Some(&lookup)),
+            move || {
+                let vod = api::resolve_vod(&vod, Some(&lookup))?;
+                let url = vod.url()?.to_string();
+                // Play through a local proxy so Kick's pre-roll ad is removed
+                // from the playlist instead of seeking past a discontinuity.
+                let proxy = vod::VodProxy::start(&url).ok()?;
+                Some((vod, url, proxy))
+            },
             move |resolved| match resolved {
-                Some(vod) => a.start_vod(vod, slug.clone()),
+                Some((vod, url, proxy)) => a.start_vod(vod, slug.clone(), url, proxy),
                 None => a.toast(a.text(
                     "Tekrarın oynatma bağlantısı alınamadı",
                     "Could not get a playable URL for this replay",
@@ -1961,28 +1970,33 @@ impl App {
         );
     }
 
-    fn start_vod(self: &Rc<Self>, vod: api::Vod, slug: String) {
-        let Some(url) = vod.url().map(|u| u.to_string()) else {
-            return;
-        };
-        let start = self
+    fn start_vod(
+        self: &Rc<Self>,
+        vod: api::Vod,
+        slug: String,
+        upstream: String,
+        proxy: Arc<vod::VodProxy>,
+    ) {
+        let resume = self
             .cfg
             .borrow()
             .resume_positions
-            .get(&url)
+            .get(&upstream)
             .copied()
             .unwrap_or(0.0);
+        let master = proxy.master_url();
         let media = Media {
             kind: MediaKind::Vod,
             slug: Some(slug),
             title: vod.title().to_string(),
             subtitle: vod_subtitle(&vod),
-            master: url.clone(),
-            url,
+            master: master.clone(),
+            url: master,
             duration: vod.duration_secs(),
-            start,
+            start: resume,
             download_id: None,
-        dvr: None,
+            dvr: None,
+            vod: Some(proxy),
         };
         self.play_media(media, "channel");
     }
@@ -1998,7 +2012,7 @@ impl App {
             duration: video.duration,
             start: video.position,
             download_id: None,
-        dvr: None,
+        dvr: None, vod: None,
         };
         self.play_media(media, "home");
     }
@@ -2195,7 +2209,7 @@ impl App {
                             duration: None,
                             start: 0.0,
                             download_id: None,
-                            dvr: None,
+                            dvr: None, vod: None,
                         });
                     }
                     None => a.toast(
@@ -3061,36 +3075,41 @@ impl App {
                 let a = self.clone();
                 let lookup = channel.clone();
                 spawn_task(
-                    move || api::find_vod(&lookup, &video),
-                    move |vod| match vod {
-                        Ok(vod) => match vod.url().map(|u| u.to_string()) {
-                            Some(url) => {
-                                let start = a
-                                    .cfg
-                                    .borrow()
-                                    .resume_positions
-                                    .get(&url)
-                                    .copied()
-                                    .unwrap_or(0.0);
-                                let media = Media {
-                                    kind: MediaKind::Vod,
-                                    slug: Some(channel.clone()),
-                                    title: vod.title().to_string(),
-                                    subtitle: vod_subtitle(&vod),
-                                    master: url.clone(),
-                                    url,
-                                    duration: vod.duration_secs(),
-                                    start,
-                                    download_id: None,
-                                    dvr: None,
-                                };
-                                a.play_media(media, "home");
-                            }
-                            None => a.toast(a.text(
-                                "Bu tekrarın oynatma bağlantısı yok",
-                                "This replay has no playable URL",
-                            )),
-                        },
+                    move || -> anyhow::Result<(api::Vod, String, Arc<vod::VodProxy>)> {
+                        let vod = api::find_vod(&lookup, &video)?;
+                        let url = vod
+                            .url()
+                            .map(str::to_string)
+                            .ok_or_else(|| anyhow::anyhow!("This replay has no playable URL"))?;
+                        let proxy = vod::VodProxy::start(&url)
+                            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+                        Ok((vod, url, proxy))
+                    },
+                    move |result: anyhow::Result<(api::Vod, String, Arc<vod::VodProxy>)>| match result {
+                        Ok((vod, url, proxy)) => {
+                            let resume = a
+                                .cfg
+                                .borrow()
+                                .resume_positions
+                                .get(&url)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let master = proxy.master_url();
+                            let media = Media {
+                                kind: MediaKind::Vod,
+                                slug: Some(channel.clone()),
+                                title: vod.title().to_string(),
+                                subtitle: vod_subtitle(&vod),
+                                master: master.clone(),
+                                url: master,
+                                duration: vod.duration_secs(),
+                                start: resume,
+                                download_id: None,
+                                dvr: None,
+                                vod: Some(proxy),
+                            };
+                            a.play_media(media, "home");
+                        }
                         Err(err) => a.toast(&format!("{err:#}")),
                     },
                 );
@@ -3569,7 +3588,10 @@ impl App {
         } else if let Some(pos) = self.player.position() {
             self.page().pos.set_text(&fmt::duration(pos));
             self.page().seek.set_value(pos);
-            if media.kind == MediaKind::Vod && media.download_id.is_none() {
+            if media.kind == MediaKind::Vod
+                && media.download_id.is_none()
+                && media.vod.is_none()
+            {
                 self.cfg
                     .borrow_mut()
                     .resume_positions
@@ -3583,7 +3605,9 @@ impl App {
         let Some(media) = self.current_media.borrow().clone() else {
             return;
         };
-        if media.kind != MediaKind::Vod {
+        if media.kind != MediaKind::Vod || media.vod.is_some() {
+            // A proxy URL is local and short-lived; saving it would leave dead
+            // "continue watching" entries after the replay is closed.
             return;
         }
         let Some(pos) = self.player.position() else {

@@ -6,6 +6,7 @@ mod dvr;
 mod fmt;
 mod mpv;
 mod ui;
+mod vod;
 
 use gtk::glib;
 use gtk::prelude::*;
