@@ -262,6 +262,26 @@ impl Vod {
     }
 }
 
+/// Stable identity of a replay for saved playback positions. Kick rotates the
+/// signed playback URL (and now leaves `source` empty in the replay list), so
+/// the URL cannot be used to find a saved position on the next launch. The v2
+/// replay id together with the channel slug can.
+pub fn vod_key(channel_slug: &str, vod: &Vod) -> String {
+    let slug = channel_slug.trim().trim_start_matches('@').to_lowercase();
+    if let Some(id) = vod.id {
+        return format!("{slug}#{id}");
+    }
+    if let Some(video) = vod.slug.as_deref().filter(|s| !s.is_empty()) {
+        return format!("{slug}:{video}");
+    }
+    format!(
+        "{}:{}:{}",
+        slug,
+        vod.session_title.as_deref().unwrap_or(""),
+        vod.created_at.as_deref().unwrap_or("")
+    )
+}
+
 pub fn channel(slug: &str) -> Result<Channel> {
     let slug = slug.trim().trim_start_matches('@').to_lowercase();
     if slug.is_empty() {
@@ -620,6 +640,20 @@ mod tests {
             })
         );
         assert_eq!(parse_target("iki kelime"), None);
+    }
+
+    #[test]
+    fn replay_key_survives_a_rotating_playback_url() {
+        let mut replay = vod(42, None, "2026-12-01 10:00:00", false);
+        replay.source = None;
+        assert_eq!(vod_key("XQC", &replay), "xqc#42");
+        replay.source = Some("https://cdn.example.com/new/master.m3u8".into());
+        assert_eq!(vod_key("xqc", &replay), "xqc#42");
+
+        let mut untagged = vod(1, None, "2026-12-01 10:00:00", false);
+        untagged.id = None;
+        untagged.slug = Some("clip-slug".into());
+        assert_eq!(vod_key("@xqc", &untagged), "xqc:clip-slug");
     }
 
     #[test]

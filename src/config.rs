@@ -12,8 +12,12 @@ pub struct Followed {
     pub name: String,
 }
 
+/// Identity of a replay whose progress is remembered. Kick rotates the signed
+/// playback URL, so it cannot be used as a long-lived key; the channel slug and
+/// replay id are stable instead. The URL is only a hint for resolving playback.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ResumeVideo {
+    /// Last known playback URL (may be empty when Kick omits `source`).
     pub url: String,
     pub title: String,
     #[serde(default)]
@@ -22,6 +26,51 @@ pub struct ResumeVideo {
     pub subtitle: String,
     pub position: f64,
     pub duration: Option<f64>,
+    /// Stable key used in `resume_positions`.
+    #[serde(default)]
+    pub key: String,
+    /// Channel slug, used to resolve a fresh playback URL when resuming.
+    #[serde(default)]
+    pub slug: String,
+    /// Replay id in Kick's v2 video list, used to resolve a fresh URL.
+    #[serde(default)]
+    pub vod_id: Option<u64>,
+}
+
+/// Data attached to a playing replay so its position can be saved even when
+/// playback goes through the local ad-stripping proxy.
+#[derive(Clone, Debug)]
+pub struct ResumeMeta {
+    pub key: String,
+    pub url: String,
+    pub slug: String,
+    pub vod_id: Option<u64>,
+}
+
+impl ResumeVideo {
+    /// Key used by older versions, or by entries saved without an id.
+    pub fn key(&self) -> String {
+        if !self.key.is_empty() {
+            self.key.clone()
+        } else if !self.slug.is_empty() {
+            if let Some(id) = self.vod_id {
+                format!("{}#{}", self.slug, id)
+            } else {
+                self.url.clone()
+            }
+        } else {
+            self.url.clone()
+        }
+    }
+
+    pub fn resume_meta(&self) -> ResumeMeta {
+        ResumeMeta {
+            key: self.key(),
+            url: self.url.clone(),
+            slug: self.slug.clone(),
+            vod_id: self.vod_id,
+        }
+    }
 }
 
 /// A replay that was downloaded for offline playback.
@@ -197,6 +246,24 @@ mod tests {
         assert_eq!(Config::default().quality, None);
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.quality, None);
+    }
+
+    #[test]
+    fn resume_entries_without_a_key_use_the_old_url_key() {
+        let legacy: super::ResumeVideo = serde_json::from_str(
+            r#"{"url":"https://cdn.example.com/old.m3u8","title":"Show","position":12.5,"duration":100.0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.key(), "https://cdn.example.com/old.m3u8");
+        assert_eq!(legacy.resume_meta().url, "https://cdn.example.com/old.m3u8");
+        assert!(legacy.resume_meta().slug.is_empty());
+
+        let current: super::ResumeVideo = serde_json::from_str(
+            r#"{"url":"","title":"Show","position":12.5,"duration":100.0,"key":"xqc#42","slug":"xqc","vod_id":42}"#,
+        )
+        .unwrap();
+        assert_eq!(current.key(), "xqc#42");
+        assert_eq!(current.resume_meta().vod_id, Some(42));
     }
 
     #[test]

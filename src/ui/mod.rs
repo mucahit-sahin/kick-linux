@@ -90,7 +90,12 @@ pub struct Media {
     /// copied on move; proxy shuts down when the last holder drops it).
     pub dvr: Option<std::sync::Arc<dvr::DvrProxy>>,
     /// Local proxy serving the replay playlist without its pre-roll ad.
+    /// Kept alive for as long as the replay is playing.
+    #[allow(dead_code)]
     pub vod: Option<std::sync::Arc<vod::VodProxy>>,
+    /// Stable replay identity for "continue watching", independent of the
+    /// short-lived proxy URL and Kick's rotating signed playback URL.
+    pub resume: Option<config::ResumeMeta>,
 }
 
 impl Media {
@@ -1399,9 +1404,9 @@ impl App {
         );
     }
 
-    /// Older versions stored only the URL and position. On startup we match
-    /// them against the VOD lists of followed channels to build metadata for the
-    /// home page.
+    /// Refreshes replay metadata on startup. Positions are keyed by the stable
+    /// channel/replay identity, not by the signed playback URL, which Kick
+    /// rotates (and now often omits from the replay list entirely).
     fn refresh_resume_videos(self: &Rc<Self>) {
         let followed = self.cfg.borrow().followed.clone();
         let positions = self.cfg.borrow().resume_positions.clone();
@@ -1417,17 +1422,22 @@ impl App {
                         continue;
                     };
                     for vod in vods {
-                        let Some(url) = vod.url() else { continue };
-                        let Some(position) = positions.get(url).copied() else {
-                            continue;
-                        };
+                        let key = api::vod_key(&followed_channel.slug, &vod);
+                        // Fall back to the URL key used by older versions.
+                        let position = positions.get(&key).copied().or_else(|| {
+                            vod.url().and_then(|url| positions.get(url).copied())
+                        });
+                        let Some(position) = position else { continue };
                         found.push(config::ResumeVideo {
-                            url: url.to_string(),
+                            url: vod.url().unwrap_or("").to_string(),
                             title: vod.title().to_string(),
                             channel: followed_channel.name.clone(),
                             subtitle: vod_subtitle(&vod),
                             position,
                             duration: vod.duration_secs(),
+                            key: key.clone(),
+                            slug: followed_channel.slug.clone(),
+                            vod_id: vod.id,
                         });
                     }
                 }
@@ -1439,11 +1449,10 @@ impl App {
                 }
                 let mut cfg = a.cfg.borrow_mut();
                 for video in found {
-                    if let Some(existing) = cfg
-                        .resume_videos
-                        .iter_mut()
-                        .find(|existing| existing.url == video.url)
-                    {
+                    let key = video.key();
+                    if let Some(existing) = cfg.resume_videos.iter_mut().find(|existing| {
+                        existing.key() == key || (!video.url.is_empty() && existing.url == video.url)
+                    }) {
                         *existing = video;
                     } else {
                         cfg.resume_videos.push(video);
@@ -1853,7 +1862,7 @@ impl App {
             duration: item.duration,
             start: item.position,
             download_id: Some(item.id.clone()),
-        dvr: None, vod: None,
+        dvr: None, vod: None, resume: None,
         };
         self.play_media(media, "downloads");
     }
@@ -1920,7 +1929,7 @@ impl App {
                                 duration: None,
                                 start: 0.0,
                                 download_id: None,
-                                dvr: None, vod: None,
+                                dvr: None, vod: None, resume: None,
                             };
                             a.play_media(media, "channel");
                         }
@@ -1977,11 +1986,17 @@ impl App {
         upstream: String,
         proxy: Arc<vod::VodProxy>,
     ) {
+        let meta = config::ResumeMeta {
+            key: api::vod_key(&slug, &vod),
+            url: upstream.clone(),
+            slug: slug.clone(),
+            vod_id: vod.id,
+        };
         let resume = self
             .cfg
             .borrow()
             .resume_positions
-            .get(&upstream)
+            .get(&meta.key)
             .copied()
             .unwrap_or(0.0);
         let master = proxy.master_url();
@@ -1997,24 +2012,85 @@ impl App {
             download_id: None,
             dvr: None,
             vod: Some(proxy),
+            resume: Some(meta),
         };
         self.play_media(media, "channel");
     }
 
     pub fn play_resume(self: &Rc<Self>, video: config::ResumeVideo) {
-        let media = Media {
-            kind: MediaKind::Vod,
-            slug: None,
-            title: video.title,
-            subtitle: video.subtitle,
-            master: video.url.clone(),
-            url: video.url,
-            duration: video.duration,
-            start: video.position,
-            download_id: None,
-        dvr: None, vod: None,
-        };
-        self.play_media(media, "home");
+        let mut meta = video.resume_meta();
+        let start = self
+            .cfg
+            .borrow()
+            .resume_positions
+            .get(&meta.key)
+            .copied()
+            .unwrap_or(video.position);
+        let slug = meta.slug.clone();
+        let lookup = slug.clone();
+        let id = meta.vod_id;
+        let hint = meta.url.clone();
+        let title = video.title;
+        let subtitle = video.subtitle;
+        let duration = video.duration;
+        let a = self.clone();
+        spawn_task(
+            move || -> anyhow::Result<(Option<api::Vod>, String, Arc<vod::VodProxy>)> {
+                // Saved URLs expire and Kick no longer lists them, so resolve
+                // the replay again from its stable channel/replay identity.
+                if !lookup.is_empty() {
+                    if let Some(id) = id {
+                        if let Ok(vod) = api::find_vod(&lookup, &id.to_string()) {
+                            let upstream = vod.url().map(str::to_string);
+                            if let Some(url) = upstream {
+                                if let Ok(proxy) = vod::VodProxy::start(&url) {
+                                    return Ok((Some(vod), url, proxy));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Older entries only carry the URL they were saved with.
+                if !hint.is_empty() {
+                    let proxy = vod::VodProxy::start(&hint)?;
+                    return Ok((None, hint, proxy));
+                }
+                Err(anyhow::anyhow!("Could not resolve this replay"))
+            },
+            move |result| match result {
+                Ok((fresh, upstream, proxy)) => {
+                    let (title, subtitle, duration) = match fresh {
+                        Some(vod) => (
+                            vod.title().to_string(),
+                            vod_subtitle(&vod),
+                            vod.duration_secs().or(duration),
+                        ),
+                        None => (title, subtitle, duration),
+                    };
+                    meta.url = upstream;
+                    let master = proxy.master_url();
+                    let media = Media {
+                        kind: MediaKind::Vod,
+                        slug: (!slug.is_empty()).then_some(slug.clone()),
+                        title,
+                        subtitle,
+                        master: master.clone(),
+                        url: master,
+                        duration,
+                        start,
+                        download_id: None,
+                        dvr: None,
+                        vod: Some(proxy),
+                        resume: Some(meta),
+                    };
+                    a.play_media(media, "home");
+                }
+                Err(err) => a.toast(&format!(
+                    "{}: {err:#}",
+                    a.text("Devam oynatılamadı", "Could not resume playback")
+                )),
+            },
+        );
     }
 
     pub fn play_media(self: &Rc<Self>, media: Media, return_page: &'static str) {
@@ -2209,7 +2285,7 @@ impl App {
                             duration: None,
                             start: 0.0,
                             download_id: None,
-                            dvr: None, vod: None,
+                            dvr: None, vod: None, resume: None,
                         });
                     }
                     None => a.toast(
@@ -3087,11 +3163,17 @@ impl App {
                     },
                     move |result: anyhow::Result<(api::Vod, String, Arc<vod::VodProxy>)>| match result {
                         Ok((vod, url, proxy)) => {
+                            let meta = config::ResumeMeta {
+                                key: api::vod_key(&channel, &vod),
+                                url: url.clone(),
+                                slug: channel.clone(),
+                                vod_id: vod.id,
+                            };
                             let resume = a
                                 .cfg
                                 .borrow()
                                 .resume_positions
-                                .get(&url)
+                                .get(&meta.key)
                                 .copied()
                                 .unwrap_or(0.0);
                             let master = proxy.master_url();
@@ -3107,6 +3189,7 @@ impl App {
                                 download_id: None,
                                 dvr: None,
                                 vod: Some(proxy),
+                                resume: Some(meta),
                             };
                             a.play_media(media, "home");
                         }
@@ -3588,15 +3671,6 @@ impl App {
         } else if let Some(pos) = self.player.position() {
             self.page().pos.set_text(&fmt::duration(pos));
             self.page().seek.set_value(pos);
-            if media.kind == MediaKind::Vod
-                && media.download_id.is_none()
-                && media.vod.is_none()
-            {
-                self.cfg
-                    .borrow_mut()
-                    .resume_positions
-                    .insert(media.master.clone(), pos);
-            }
         }
         self.save_current_position();
     }
@@ -3605,9 +3679,7 @@ impl App {
         let Some(media) = self.current_media.borrow().clone() else {
             return;
         };
-        if media.kind != MediaKind::Vod || media.vod.is_some() {
-            // A proxy URL is local and short-lived; saving it would leave dead
-            // "continue watching" entries after the replay is closed.
+        if media.kind != MediaKind::Vod {
             return;
         }
         let Some(pos) = self.player.position() else {
@@ -3624,33 +3696,62 @@ impl App {
             }
             return;
         }
+        // Playback normally runs through the ad-stripping proxy, whose URL is
+        // local and short-lived. Save against the replay's stable identity so
+        // the entry survives app restarts and URL rotation.
+        let resume = media.resume.clone().unwrap_or(config::ResumeMeta {
+            key: media.master.clone(),
+            url: media.master.clone(),
+            slug: media.slug.clone().unwrap_or_default(),
+            vod_id: None,
+        });
+        let key = resume.key.clone();
         let duration = media.duration.or_else(|| self.player.duration());
+        let channel = self
+            .current_channel
+            .borrow()
+            .as_ref()
+            .map(|ch| ch.display_name().to_string())
+            .unwrap_or_default();
         let mut cfg = self.cfg.borrow_mut();
         if duration.is_some_and(|d| pos >= d - 5.0) {
-            cfg.resume_positions.remove(&media.master);
-            cfg.resume_videos.retain(|video| video.url != media.master);
+            cfg.resume_positions.remove(&key);
+            cfg.resume_videos.retain(|video| {
+                video.key() != key && video.url != resume.url && video.url != media.master
+            });
         } else if pos > 1.0 {
-            cfg.resume_positions.insert(media.master.clone(), pos);
+            cfg.resume_positions.insert(key.clone(), pos);
             if let Some(video) = cfg
                 .resume_videos
                 .iter_mut()
-                .find(|video| video.url == media.master)
+                .find(|video| video.key() == key || (!resume.url.is_empty() && video.url == resume.url))
             {
                 video.position = pos;
                 video.duration = duration;
+                if !resume.url.is_empty() {
+                    video.url = resume.url.clone();
+                }
             } else {
+                let channel = if !channel.is_empty() {
+                    channel.clone()
+                } else {
+                    cfg.resume_videos
+                        .iter()
+                        .rev()
+                        .find(|v| v.key == key)
+                        .map(|v| v.channel.clone())
+                        .unwrap_or_default()
+                };
                 cfg.resume_videos.push(config::ResumeVideo {
-                    url: media.master,
-                    title: media.title,
-                    channel: self
-                        .current_channel
-                        .borrow()
-                        .as_ref()
-                        .map(|channel| channel.display_name().to_string())
-                        .unwrap_or_default(),
-                    subtitle: media.subtitle,
+                    url: resume.url,
+                    title: media.title.clone(),
+                    channel,
+                    subtitle: media.subtitle.clone(),
                     position: pos,
                     duration,
+                    key,
+                    slug: resume.slug.clone(),
+                    vod_id: resume.vod_id,
                 });
             }
         }

@@ -294,28 +294,26 @@ pub fn render(app: &Rc<App>) {
         meta.add_css_class("caption");
         texts.append(&meta);
 
-        if let Some(url) = vod.url() {
-            if let Some(position) = a_resume_position(app, url) {
-                let progress = gtk::ProgressBar::new();
-                progress.set_show_text(false);
-                progress.set_fraction(
-                    vod.duration_secs()
-                        .filter(|duration| *duration > 0.0)
-                        .map(|duration| (position / duration).clamp(0.0, 1.0))
-                        .unwrap_or(0.0),
-                );
-                texts.append(&progress);
-                let resume_text = if app.is_english() {
-                    format!("Resume at: {}", fmt::duration(position))
-                } else {
-                    format!("Kaldığın yer: {}", fmt::duration(position))
-                };
-                let resume = gtk::Label::new(Some(&resume_text));
-                resume.set_xalign(0.0);
-                resume.add_css_class("dim-label");
-                resume.add_css_class("caption");
-                texts.append(&resume);
-            }
+        if let Some(position) = a_resume_position(app, &channel.slug, &vod) {
+            let progress = gtk::ProgressBar::new();
+            progress.set_show_text(false);
+            progress.set_fraction(
+                vod.duration_secs()
+                    .filter(|duration| *duration > 0.0)
+                    .map(|duration| (position / duration).clamp(0.0, 1.0))
+                    .unwrap_or(0.0),
+            );
+            texts.append(&progress);
+            let resume_text = if app.is_english() {
+                format!("Resume at: {}", fmt::duration(position))
+            } else {
+                format!("Kaldığın yer: {}", fmt::duration(position))
+            };
+            let resume = gtk::Label::new(Some(&resume_text));
+            resume.set_xalign(0.0);
+            resume.add_css_class("dim-label");
+            resume.add_css_class("caption");
+            texts.append(&resume);
         }
 
         let download = gtk::Button::from_icon_name("document-save-symbolic");
@@ -339,9 +337,18 @@ pub fn render(app: &Rc<App>) {
     container.append(&list);
 }
 
-fn a_resume_position(app: &Rc<App>, url: &str) -> Option<f64> {
-    app.cfg.borrow().resume_videos.iter()
-        .find(|video| video.url == url)
+fn a_resume_position(app: &Rc<App>, slug: &str, vod: &crate::api::Vod) -> Option<f64> {
+    let key = crate::api::vod_key(slug, vod);
+    let cfg = app.cfg.borrow();
+    cfg.resume_videos
+        .iter()
+        .find(|video| {
+            video.key() == key
+                || (vod.id.is_some()
+                    && video.slug == slug
+                    && video.vod_id == vod.id)
+        })
         .map(|video| video.position)
-        .or_else(|| app.cfg.borrow().resume_positions.get(url).copied())
+        .or_else(|| cfg.resume_positions.get(&key).copied())
+        .or_else(|| vod.url().and_then(|url| cfg.resume_positions.get(url).copied()))
 }

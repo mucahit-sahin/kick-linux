@@ -142,9 +142,13 @@ fn resume_section(app: &Rc<App>, container: &gtk::Box) {
         open.connect_released(move |_, _, _, _| a.play_resume(resume_video.clone()));
         row.add_controller(open);
         let a = app.clone();
+        let key = video.key();
         let url = video.url.clone();
         remove.connect_clicked(move |_| {
-            a.cfg.borrow_mut().resume_videos.retain(|item| item.url != url);
+            a.cfg.borrow_mut().resume_videos.retain(|item| {
+                item.key() != key && (url.is_empty() || item.url != url)
+            });
+            a.cfg.borrow_mut().resume_positions.remove(&key);
             a.cfg.borrow_mut().resume_positions.remove(&url);
             let cfg = a.cfg.borrow().clone();
             if let Err(err) = config::save(&cfg) {
