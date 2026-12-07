@@ -35,6 +35,9 @@ Player — video playback with quality, speed and silence controls:
   of the stream and back; a LIVE button jumps back to the low-latency live
   edge. Works while the channel's ongoing recording is available; otherwise the
   live player is unchanged. (Mini players are unaffected.)
+- Live catch-up: pause a stream and pick a speed above 1x (or tap the LIVE
+  badge) to catch back up; playback automatically returns to 1x once the live
+  edge is reached
 - Skip silent parts in replays (VOD), can be toggled on/off
 - Silence threshold (dB) and minimum silence duration adjustable from the menu
 - Discord Rich Presence while watching a livestream or a replay (off by default,

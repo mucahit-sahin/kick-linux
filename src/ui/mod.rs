@@ -149,6 +149,14 @@ pub(crate) fn speed_label(speed: f64) -> String {
     }
 }
 
+/// Whether a speed picked from the Speed menu should engage the automatic
+/// "back to 1x at the live edge" behaviour. Only a live stream at the
+/// low-latency edge qualifies: a rewound stream has its own recording→live
+/// handoff, and a replay must keep the chosen speed.
+pub(crate) fn speed_needs_catch_up(kind: MediaKind, dvr_active: bool, speed: f64) -> bool {
+    kind == MediaKind::Live && !dvr_active && speed > 1.0
+}
+
 pub(crate) fn effective_duration(duration: Option<f64>, estimate: Option<f64>) -> Option<f64> {
     match (duration, estimate) {
         (Some(d), Some(e)) => Some(d.max(e)),
@@ -2865,6 +2873,24 @@ impl App {
         }
     }
 
+    /// Called after a speed is chosen in the player's Speed menu. Pausing a
+    /// live stream and then playing it faster is a common way to catch back up;
+    /// arm the existing "live edge" detector so `tick` restores 1x once the
+    /// buffer is drained. Timeshift and replays keep the chosen speed.
+    pub fn on_speed_selected(self: &Rc<Self>, speed: f64) {
+        let kind = self.current_media.borrow().as_ref().map(|m| m.kind);
+        let catch_up = kind
+            .is_some_and(|kind| speed_needs_catch_up(kind, self.dvr_active.get(), speed));
+        self.live_catch_up.set(catch_up);
+        if catch_up {
+            // Ignore the brief underrun right after the change; the demuxer
+            // cache can read empty before playback has actually resumed.
+            self.catch_up_hold.set(Some(Instant::now()));
+        } else {
+            self.catch_up_hold.set(None);
+        }
+    }
+
     /// Starts playing the live stream from its ongoing recording, at `target`
     /// seconds from the beginning of the stream.
     fn enter_timeshift(self: &Rc<Self>, target: f64) {
@@ -3630,6 +3656,9 @@ impl App {
             }
             if !hold
                 && self.phase.get() == Phase::Playing
+                // A user who paused to speed up must actually resume before we
+                // decide the live edge has been reached.
+                && !self.player.is_paused()
                 && self.live_catch_up.get()
                 && self
                     .player
@@ -3936,7 +3965,7 @@ pub fn vod_subtitle(vod: &api::Vod) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_threshold, effective_duration, rewound_url, silence_allowed_for, timeshift_reached_live_edge, timeshift_reached_live_edge_effective, MediaKind, LIVE_EDGE_EPSILON_SECS};
+    use super::{auto_threshold, effective_duration, rewound_url, silence_allowed_for, speed_needs_catch_up, timeshift_reached_live_edge, timeshift_reached_live_edge_effective, MediaKind, LIVE_EDGE_EPSILON_SECS};
 
     #[test]
     fn needs_enough_audio_samples() {
@@ -4050,5 +4079,19 @@ mod tests {
         // Live at the edge: never. Rewound live (timeshift, dvr_active): yes.
         assert!(!silence_allowed_for(MediaKind::Live, false));
         assert!(silence_allowed_for(MediaKind::Live, true));
+    }
+
+    #[test]
+    fn manual_speed_up_arms_live_catch_up_only_at_the_edge() {
+        // Pausing and speeding up a live stream at the edge is catch-up, so the
+        // app must restore 1x once the live edge is reached.
+        assert!(speed_needs_catch_up(MediaKind::Live, false, 1.25));
+        assert!(speed_needs_catch_up(MediaKind::Live, false, 2.0));
+        // 1x or slower keeps the chosen speed; there is nothing to catch up.
+        assert!(!speed_needs_catch_up(MediaKind::Live, false, 1.0));
+        assert!(!speed_needs_catch_up(MediaKind::Live, false, 0.5));
+        // A rewound stream has its own handoff; replays never auto-reset.
+        assert!(!speed_needs_catch_up(MediaKind::Live, true, 2.0));
+        assert!(!speed_needs_catch_up(MediaKind::Vod, false, 2.0));
     }
 }

@@ -598,7 +598,7 @@ impl PlayerPage {
             app.update_volume_icon();
         }
         self.set_controls_visible(true);
-        self.set_speed_options(&player);
+        self.set_speed_options(&app, &player);
     }
 
     /// Shows/hides the controls (with a smooth transition).
@@ -922,7 +922,7 @@ impl PlayerPage {
         }
     }
 
-    pub fn set_speed_options(&self, player: &mpv::SharedPlayer) {
+    pub fn set_speed_options(&self, app: &Rc<App>, player: &mpv::SharedPlayer) {
         clear_container(&self.speed_box);
         for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
             let label = if speed == 1.0 {
@@ -938,10 +938,18 @@ impl PlayerPage {
             let selected = label.clone();
             let speed_btn = self.speed_btn.clone();
             let speed_popover = self.speed_popover.clone();
+            let a = app.clone();
+            let focused = player.clone();
             button.connect_clicked(move |_| {
                 p.set_speed(speed);
                 speed_btn.set_label(&selected);
                 speed_popover.popdown();
+                // On a live stream, speeding up means "catch up": the app
+                // restores 1x automatically once the live edge is reached.
+                // Only the focused stream's speed affects that app-wide state.
+                if Rc::ptr_eq(&a.player.get(), &focused.get()) {
+                    a.on_speed_selected(speed);
+                }
             });
             self.speed_box.append(&button);
         }
