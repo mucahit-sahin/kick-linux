@@ -4,7 +4,7 @@ use crate::api;
 use crate::config;
 use crate::fmt;
 use crate::mpv;
-use crate::ui::{clear_container, App, Media, MediaKind};
+use crate::ui::{clear_container, App, HoldSource, Media, MediaKind};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::Cell;
@@ -47,6 +47,9 @@ pub struct PlayerPage {
     pub center: gtk::Box,
     pub spinner: gtk::Spinner,
     pub status_label: gtk::Label,
+    /// "2x" pill shown while the user holds Space / the left mouse button
+    /// to temporarily play at 2x.
+    pub speed_indicator: gtk::Label,
     /// Pending target when the user changes the progress bar, before it is sent to mpv.
     /// These are `Rc<Cell<_>>` so the `change_value` callback and the player tick
     /// share the same cell. A plain `Cell<T>: Clone` copies its contents instead
@@ -282,8 +285,20 @@ impl PlayerPage {
         mini_click_area.set_vexpand(true);
         mini_click_area.set_can_target(true);
         mini_click_area.set_visible(false);
+        // Hold-to-2x indicator: top-centre so it stays clear of the buffering
+        // spinner in the middle and works while the controls are hidden.
+        // It must not target events, or it would swallow the very press that
+        // is being held down on the video.
+        let speed_indicator = gtk::Label::new(Some("2x"));
+        speed_indicator.add_css_class("hold-speed");
+        speed_indicator.set_halign(gtk::Align::Center);
+        speed_indicator.set_valign(gtk::Align::Start);
+        speed_indicator.set_margin_top(64);
+        speed_indicator.set_can_target(false);
+        speed_indicator.set_visible(false);
         page.add_overlay(&controls);
         page.add_overlay(&center);
+        page.add_overlay(&speed_indicator);
         page.add_overlay(&mini_click_area);
         page.add_overlay(&mini_close);
 
@@ -320,6 +335,7 @@ impl PlayerPage {
             center,
             spinner,
             status_label,
+            speed_indicator,
             pending_seek: Rc::new(Cell::new(None)),
             last_user_change: Rc::new(Cell::new(None)),
             hide_generation: Cell::new(0),
@@ -385,10 +401,11 @@ impl PlayerPage {
             click.set_propagation_phase(gtk::PropagationPhase::Capture);
             self.mini_click_area.add_controller(click);
         }
-        // Click video: play/pause, double-click: fullscreen
+        // Click video: a short tap toggles play/pause on release, holding
+        // the button plays at 2x until it is let go (see `HoldTracker`),
+        // double-click: fullscreen.
         {
             let a = app.clone();
-            let p = player.clone();
             let weak = weak_page.clone();
             let click = gtk::GestureClick::new();
             click.set_button(1);
@@ -402,13 +419,25 @@ impl PlayerPage {
                     a.activate_page(&page);
                     return;
                 }
-                if n_press == 2 {
+                if n_press >= 2 {
+                    // This press is a double-click, not a tap/hold: drop
+                    // the click source without treating it as a tap. A
+                    // Space hold in progress stays alive.
+                    a.hold_cancel_source(HoldSource::Click);
                     a.toggle_fullscreen();
                 } else {
-                    p.toggle_pause();
-                    a.sync_pause_icon();
-                    a.poke_controls();
+                    a.hold_press(HoldSource::Click);
                 }
+            });
+            let a = app.clone();
+            click.connect_released(move |_, _, _, _| {
+                a.hold_release(HoldSource::Click);
+            });
+            // Released outside the video (or the gesture was broken off):
+            // end the hold without toggling pause.
+            let a = app.clone();
+            click.connect_unpaired_release(move |_, _, _, _, _| {
+                a.hold_cancel_source(HoldSource::Click);
             });
             self.area.add_controller(click);
         }
@@ -981,5 +1010,17 @@ impl PlayerPage {
     pub fn hide_status(&self) {
         self.spinner.stop();
         self.center.set_visible(false);
+    }
+
+    /// Shows the hold-to-2x pill with the given speed text, or hides it
+    /// when passed `None`.
+    pub fn set_speed_indicator(&self, text: Option<&str>) {
+        match text {
+            Some(text) => {
+                self.speed_indicator.set_text(text);
+                self.speed_indicator.set_visible(true);
+            }
+            None => self.speed_indicator.set_visible(false),
+        }
     }
 }

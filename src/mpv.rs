@@ -429,6 +429,24 @@ impl Player {
         }
     }
 
+    /// The speed that applies when no transient boost is active. While a
+    /// silence is being skipped at 10x, this is the speed playback returns
+    /// to afterwards (`saved_speed`); otherwise it is the current speed.
+    /// Unlike `speed()`, it never reports the transient silence boost.
+    pub fn base_speed(&self) -> f64 {
+        if self.silence_active.get() {
+            self.saved_speed.get().clamp(0.25, 8.0)
+        } else {
+            self.speed()
+        }
+    }
+
+    /// Actual current speed without the 8x clamp applied by `speed()`, so
+    /// the 10x silence boost is reported faithfully.
+    pub fn effective_speed(&self) -> f64 {
+        self.get_f64("speed").unwrap_or(1.0).clamp(0.1, 60.0)
+    }
+
     fn set_flag(&self, name: &str, value: bool) {
         if let Ok(name) = CString::new(name) {
             let mut v: c_int = if value { 1 } else { 0 };
@@ -758,6 +776,9 @@ impl SharedPlayer {
     pub fn toggle_pause(&self) {
         self.get().toggle_pause();
     }
+    pub fn set_paused(&self, paused: bool) {
+        self.get().set_paused(paused);
+    }
     pub fn set_mute(&self, muted: bool) {
         self.get().set_mute(muted);
     }
@@ -770,6 +791,12 @@ impl SharedPlayer {
 
     pub fn set_speed(&self, speed: f64) {
         self.get().set_speed(speed);
+    }
+    pub fn base_speed(&self) -> f64 {
+        self.get().base_speed()
+    }
+    pub fn effective_speed(&self) -> f64 {
+        self.get().effective_speed()
     }
     pub fn position(&self) -> Option<f64> {
         self.get().position()

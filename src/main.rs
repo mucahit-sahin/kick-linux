@@ -334,6 +334,16 @@ const CSS: &str = r#"
     font-weight: bold;
 }
 
+/* Pill shown while Space / the left mouse button is held for 2x playback. */
+.hold-speed {
+    background-color: rgba(0, 0, 0, 0.68);
+    color: #ffffff;
+    border-radius: 999px;
+    padding: 8px 18px;
+    font-size: 20px;
+    font-weight: bold;
+}
+
 .video-scale trough {
     min-height: 4px;
     border-radius: 999px;

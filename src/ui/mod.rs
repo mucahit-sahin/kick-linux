@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
@@ -157,6 +157,141 @@ pub(crate) fn speed_needs_catch_up(kind: MediaKind, dvr_active: bool, speed: f64
     kind == MediaKind::Live && !dvr_active && speed > 1.0
 }
 
+/// Speed played at while Space or the left mouse button is held down.
+pub const HOLD_BOOST_SPEED: f64 = 2.0;
+/// How long a press must last before it counts as a hold (2x boost) rather
+/// than a tap (play/pause). Shorter than typical deliberate-hold intent but
+/// long enough that an ordinary tap never flashes the boost.
+pub(crate) const HOLD_BOOST_DELAY: Duration = Duration::from_millis(200);
+
+/// One of the two inputs that can hold the 2x boost.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HoldSource {
+    Space,
+    Click,
+}
+
+/// What releasing (or cancelling) one hold source should do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HoldOutcome {
+    /// This source was not being tracked.
+    Ignored,
+    /// A short press: the caller performs the tap action (toggle pause).
+    Tap,
+    /// A long press / the boost ended: no tap action.
+    Held,
+    /// Another source is still held; the decision is deferred.
+    StillHeld,
+}
+
+/// Tap-vs-hold state machine for Space and the left mouse button on the
+/// focused player. A press held past `HOLD_BOOST_DELAY` engages one shared
+/// boost (the second source neither re-triggers nor ends it early); a
+/// release before that is a tap. Keyboard auto-repeat presses are ignored.
+#[derive(Default)]
+pub(crate) struct HoldTracker {
+    space_since: Option<Instant>,
+    click_since: Option<Instant>,
+    active: bool,
+}
+
+impl HoldTracker {
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn slot(&mut self, source: HoldSource) -> &mut Option<Instant> {
+        match source {
+            HoldSource::Space => &mut self.space_since,
+            HoldSource::Click => &mut self.click_since,
+        }
+    }
+
+    fn any_pressed(&self) -> bool {
+        self.space_since.is_some() || self.click_since.is_some()
+    }
+
+    /// Tracks a press. Returns false when the source is already tracked
+    /// (key auto-repeat), leaving the original press time untouched.
+    pub(crate) fn press(&mut self, source: HoldSource, now: Instant) -> bool {
+        let slot = self.slot(source);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(now);
+        true
+    }
+
+    /// Engages the boost when some press has lasted at least
+    /// `HOLD_BOOST_DELAY`. Returns true only on the transition.
+    pub(crate) fn maybe_activate(&mut self, now: Instant) -> bool {
+        if self.active {
+            return false;
+        }
+        let earliest = [self.space_since, self.click_since]
+            .into_iter()
+            .flatten()
+            .min();
+        match earliest {
+            Some(since) if now.duration_since(since) >= HOLD_BOOST_DELAY => {
+                self.active = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn release(&mut self, source: HoldSource, now: Instant) -> HoldOutcome {
+        let Some(since) = self.slot(source).take() else {
+            return HoldOutcome::Ignored;
+        };
+        if self.any_pressed() {
+            return HoldOutcome::StillHeld;
+        }
+        if self.take_active() {
+            return HoldOutcome::Held;
+        }
+        // Never activated (activation timeout has not run yet, or the press
+        // simply ended first): a release at/after the delay is a hold that
+        // missed its boost, not a tap.
+        if now.duration_since(since) >= HOLD_BOOST_DELAY {
+            HoldOutcome::Held
+        } else {
+            HoldOutcome::Tap
+        }
+    }
+
+    /// Drops a source without a tap: double-click, release outside the
+    /// video, or a broken gesture.
+    pub(crate) fn cancel_source(&mut self, source: HoldSource) -> HoldOutcome {
+        if self.slot(source).take().is_none() {
+            return HoldOutcome::Ignored;
+        }
+        if self.any_pressed() {
+            return HoldOutcome::StillHeld;
+        }
+        if self.take_active() {
+            HoldOutcome::Held
+        } else {
+            HoldOutcome::Ignored
+        }
+    }
+
+    /// Forgets everything (stream switch, leaving the player, ...).
+    /// Returns whether the boost was engaged.
+    pub(crate) fn clear(&mut self) -> bool {
+        self.space_since = None;
+        self.click_since = None;
+        self.take_active()
+    }
+
+    fn take_active(&mut self) -> bool {
+        let was = self.active;
+        self.active = false;
+        was
+    }
+}
+
 pub(crate) fn effective_duration(duration: Option<f64>, estimate: Option<f64>) -> Option<f64> {
     match (duration, estimate) {
         (Some(d), Some(e)) => Some(d.max(e)),
@@ -266,6 +401,13 @@ pub struct App {
     /// Ignore "caught up" speed resets for a moment after a handoff/load: the
     /// demuxer cache briefly reads empty while it refills after a seek.
     catch_up_hold: Cell<Option<Instant>>,
+    /// Space / left-button hold-to-2x state for the focused player.
+    hold: RefCell<HoldTracker>,
+    /// Speed to restore when a hold boost ends.
+    hold_saved_speed: Cell<f64>,
+    /// Whether the hold found the player paused (temporarily resumed for
+    /// the boost; re-paused on release).
+    hold_was_paused: Cell<bool>,
     pub active_downloads: RefCell<HashMap<String, ActiveDownload>>,
     download_indicator: gtk::Button,
     download_indicator_label: gtk::Label,
@@ -577,6 +719,9 @@ impl App {
             buffering: Cell::new(false),
             pending_live_seek: Cell::new(None),
             catch_up_hold: Cell::new(None),
+            hold: RefCell::new(HoldTracker::default()),
+            hold_saved_speed: Cell::new(1.0),
+            hold_was_paused: Cell::new(false),
             active_downloads: RefCell::new(HashMap::new()),
             download_indicator: download_indicator.clone(),
             download_indicator_label,
@@ -1124,9 +1269,10 @@ impl App {
                 }
 
                 if keyval == Key::space {
-                    a.player.toggle_pause();
-                    a.sync_pause_icon();
-                    a.poke_controls();
+                    // A tap toggles pause (on release); holding engages
+                    // the 2x boost. Auto-repeat presses are ignored by
+                    // the tracker.
+                    a.hold_press(HoldSource::Space);
                     return glib::Propagation::Stop;
                 }
                 if keyval == Key::f || keyval == Key::F {
@@ -1171,6 +1317,12 @@ impl App {
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
+            });
+            let a = self.clone();
+            keys.connect_key_released(move |_, keyval, _code, _mods| {
+                if keyval == gtk::gdk::Key::space {
+                    a.hold_release(HoldSource::Space);
+                }
             });
             self.window.add_controller(keys);
         }
@@ -2485,6 +2637,8 @@ impl App {
             return;
         }
 
+        // The outgoing stream keeps its own (restored) speed as a mini.
+        self.cancel_hold_boost(true);
         self.save_current_position();
 
         // Repoint only the app's mini/full handles. Each page keeps its own
@@ -2637,6 +2791,9 @@ impl App {
     }
 
     pub fn switch_quality(self: &Rc<Self>, url: Option<String>, label: String) {
+        // Loading the same stream again keeps mpv's speed, so a held
+        // boost would survive the switch; restore and let go of it.
+        self.cancel_hold_boost(true);
         let Some(mut media) = self.current_media.borrow().clone() else {
             return;
         };
@@ -2678,6 +2835,8 @@ impl App {
     }
 
     pub fn stop_player(self: &Rc<Self>) {
+        // The speed is reset to 1x below; a held boost must not linger.
+        self.cancel_hold_boost(false);
         self.save_current_position();
         self.reset_auto_silence();
         self.player.set_silence_allowed(false);
@@ -2770,6 +2929,7 @@ impl App {
             self.page().page.set_visible(false);
             return;
         };
+        self.cancel_hold_boost(true);
         self.show_full_player();
         self.stack.set_visible_child_name("player");
         self.page().set_controls_visible(true);
@@ -2803,6 +2963,8 @@ impl App {
     }
 
     fn show_mini_player(self: &Rc<Self>) {
+        // A transient hold boost does not follow the stream into the tile.
+        self.cancel_hold_boost(true);
         // Demoting to a mini tile does NOT force a rewound live stream back to
         // live. The DVR proxy belongs to this stream's `Media`, not the focused
         // slot, so it stays alive and moves with the tile. `dvr_active`,
@@ -2891,6 +3053,110 @@ impl App {
         }
     }
 
+    // ---- hold Space / left button for 2x ----
+
+    /// Registers a Space/click press on the focused player and arms the
+    /// delayed boost activation. A release before the delay is handled as
+    /// the usual tap (play/pause) by `hold_release`.
+    pub fn hold_press(self: &Rc<Self>, source: HoldSource) {
+        if self.stack.visible_child_name().as_deref() != Some("player")
+            || self.current_media.borrow().is_none()
+        {
+            return;
+        }
+        if !self.hold.borrow_mut().press(source, Instant::now()) {
+            return; // keyboard auto-repeat of an already-tracked press
+        }
+        let a = self.clone();
+        glib::timeout_add_local(HOLD_BOOST_DELAY, move || {
+            a.maybe_activate_hold();
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn maybe_activate_hold(self: &Rc<Self>) {
+        if !self.hold.borrow_mut().maybe_activate(Instant::now()) {
+            return;
+        }
+        if self.stack.visible_child_name().as_deref() != Some("player")
+            || self.current_media.borrow().is_none()
+        {
+            self.hold.borrow_mut().clear();
+            return;
+        }
+        // `base_speed` is the speed outside transient boosts (silence
+        // skipping at 10x), so the restore is correct even when a silence
+        // is being skipped right now: `set_speed` then only retargets the
+        // saved speed, and a silence ending mid-hold lands on 2x.
+        self.hold_saved_speed.set(self.player.base_speed());
+        self.hold_was_paused.set(self.player.is_paused());
+        self.player.set_speed(HOLD_BOOST_SPEED);
+        if self.hold_was_paused.get() {
+            // Holding while paused previews the video at 2x; releasing
+            // re-pauses (see `end_hold_boost`).
+            self.player.set_paused(false);
+            self.sync_pause_icon();
+        }
+        let page = self.page();
+        page.speed_btn.set_label(&speed_label(HOLD_BOOST_SPEED));
+        page.set_speed_indicator(Some(&speed_label(self.player.effective_speed())));
+        self.poke_controls();
+    }
+
+    pub fn hold_release(self: &Rc<Self>, source: HoldSource) {
+        match self.hold.borrow_mut().release(source, Instant::now()) {
+            HoldOutcome::Tap => {
+                if self.stack.visible_child_name().as_deref() == Some("player")
+                    && self.current_media.borrow().is_some()
+                {
+                    self.player.toggle_pause();
+                    self.sync_pause_icon();
+                    self.poke_controls();
+                }
+            }
+            HoldOutcome::Held => self.end_hold_boost(),
+            HoldOutcome::Ignored | HoldOutcome::StillHeld => {}
+        }
+    }
+
+    /// Drops one source without a tap (double-click, release outside).
+    pub fn hold_cancel_source(self: &Rc<Self>, source: HoldSource) {
+        if self.hold.borrow_mut().cancel_source(source) == HoldOutcome::Held {
+            self.end_hold_boost();
+        }
+    }
+
+    /// Restores the pre-hold speed/pause state and hides the indicator.
+    /// The tracker has already been disengaged by the caller.
+    fn end_hold_boost(self: &Rc<Self>) {
+        let saved = self.hold_saved_speed.get();
+        self.player.set_speed(saved);
+        let page = self.page();
+        page.speed_btn.set_label(&speed_label(saved));
+        page.set_speed_indicator(None);
+        if self.hold_was_paused.get() {
+            self.player.set_paused(true);
+            self.sync_pause_icon();
+        }
+        self.hold_was_paused.set(false);
+        self.hold_saved_speed.set(1.0);
+    }
+
+    /// Forgets any in-flight hold. With `restore`, the pre-hold speed and
+    /// pause state are put back first; without it, the caller is about to
+    /// set the speed itself (stream switch, live handoff, ...).
+    pub fn cancel_hold_boost(self: &Rc<Self>, restore: bool) {
+        if self.hold.borrow_mut().clear() {
+            if restore {
+                self.end_hold_boost();
+            } else {
+                self.page().set_speed_indicator(None);
+            }
+        }
+        self.hold_was_paused.set(false);
+        self.hold_saved_speed.set(1.0);
+    }
+
     /// Starts playing the live stream from its ongoing recording, at `target`
     /// seconds from the beginning of the stream.
     fn enter_timeshift(self: &Rc<Self>, target: f64) {
@@ -2903,6 +3169,8 @@ impl App {
         if media.kind != MediaKind::Live {
             return;
         }
+        // The speed is set to 1x below for the recording playback.
+        self.cancel_hold_boost(false);
         let target = target.max(0.0);
         media.url = proxy.master_url();
         // The proxy belongs to this stream's `Media`, not the focused slot.
@@ -2981,6 +3249,8 @@ impl App {
             self.pending_live_seek.set(None);
             return;
         }
+        // The speed is chosen explicitly below for the live-edge playback.
+        self.cancel_hold_boost(false);
         media.url = media.master.clone();
         self.current_media.replace(Some(media.clone()));
         self.dvr_active.set(false);
@@ -3479,6 +3749,14 @@ impl App {
         };
         let live = media.kind == MediaKind::Live;
 
+        // While a hold boost is engaged, keep the on-screen speed pill in
+        // sync with the effective speed (silence skipping may briefly
+        // take it to 10x; `poll_events` above already applied that).
+        if self.hold.borrow().is_active() {
+            self.page()
+                .set_speed_indicator(Some(&speed_label(self.player.effective_speed())));
+        }
+
         // A live HLS player can run out of data at the tail of the playlist
         // while mpv is still "playing" (`idle-active` stays false). Show the
         // spinner so a cache underrun is not mistaken for a frozen app.
@@ -3659,6 +3937,10 @@ impl App {
                 // A user who paused to speed up must actually resume before we
                 // decide the live edge has been reached.
                 && !self.player.is_paused()
+                // While a hold boost is engaged the speed is the user's,
+                // not catch-up's; the reset runs on a later tick after
+                // release, once the pre-hold speed is restored.
+                && !self.hold.borrow().is_active()
                 && self.live_catch_up.get()
                 && self
                     .player
@@ -3965,7 +4247,7 @@ pub fn vod_subtitle(vod: &api::Vod) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_threshold, effective_duration, rewound_url, silence_allowed_for, speed_needs_catch_up, timeshift_reached_live_edge, timeshift_reached_live_edge_effective, MediaKind, LIVE_EDGE_EPSILON_SECS};
+    use super::{auto_threshold, effective_duration, rewound_url, silence_allowed_for, speed_needs_catch_up, timeshift_reached_live_edge, timeshift_reached_live_edge_effective, Duration, HoldOutcome, HoldSource, HoldTracker, Instant, MediaKind, LIVE_EDGE_EPSILON_SECS};
 
     #[test]
     fn needs_enough_audio_samples() {
@@ -4093,5 +4375,118 @@ mod tests {
         // A rewound stream has its own handoff; replays never auto-reset.
         assert!(!speed_needs_catch_up(MediaKind::Live, true, 2.0));
         assert!(!speed_needs_catch_up(MediaKind::Vod, false, 2.0));
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn hold_short_press_is_a_tap() {
+        let mut tracker = HoldTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.press(HoldSource::Space, t0));
+        assert!(!tracker.maybe_activate(t0 + ms(50)));
+        assert_eq!(
+            tracker.release(HoldSource::Space, t0 + ms(80)),
+            HoldOutcome::Tap
+        );
+        assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn hold_long_press_activates_once_and_ends_as_held() {
+        let mut tracker = HoldTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.press(HoldSource::Click, t0));
+        assert!(!tracker.maybe_activate(t0 + ms(100)));
+        assert!(tracker.maybe_activate(t0 + ms(250)));
+        // A second activation attempt while engaged does not re-fire.
+        assert!(!tracker.maybe_activate(t0 + ms(300)));
+        assert!(tracker.is_active());
+        assert_eq!(
+            tracker.release(HoldSource::Click, t0 + ms(900)),
+            HoldOutcome::Held
+        );
+        assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn hold_release_after_delay_without_activation_is_not_a_tap() {
+        // The activation timeout never ran (busy main loop): a release
+        // at/after the delay must not toggle pause.
+        let mut tracker = HoldTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.press(HoldSource::Click, t0));
+        assert_eq!(
+            tracker.release(HoldSource::Click, t0 + ms(400)),
+            HoldOutcome::Held
+        );
+    }
+
+    #[test]
+    fn hold_autorepeat_does_not_reset_the_press_time() {
+        let mut tracker = HoldTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.press(HoldSource::Space, t0));
+        assert!(!tracker.press(HoldSource::Space, t0 + ms(150)));
+        // Activates based on the first press, not the repeat.
+        assert!(tracker.maybe_activate(t0 + ms(210)));
+    }
+
+    #[test]
+    fn hold_two_sources_share_one_boost() {
+        let mut tracker = HoldTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.press(HoldSource::Space, t0));
+        assert!(tracker.maybe_activate(t0 + ms(250)));
+        assert!(tracker.press(HoldSource::Click, t0 + ms(260)));
+        // Letting go of one source keeps the boost while the other holds.
+        assert_eq!(
+            tracker.release(HoldSource::Space, t0 + ms(300)),
+            HoldOutcome::StillHeld
+        );
+        assert!(tracker.is_active());
+        assert_eq!(
+            tracker.release(HoldSource::Click, t0 + ms(350)),
+            HoldOutcome::Held
+        );
+        assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn hold_cancel_source_ends_boost_without_tap_and_resets() {
+        let mut tracker = HoldTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.press(HoldSource::Click, t0));
+        assert!(tracker.maybe_activate(t0 + ms(250)));
+        assert_eq!(tracker.cancel_source(HoldSource::Click), HoldOutcome::Held);
+        assert!(!tracker.is_active());
+        // A fresh short press afterwards is a normal tap again.
+        assert!(tracker.press(HoldSource::Click, t0 + ms(500)));
+        assert_eq!(
+            tracker.release(HoldSource::Click, t0 + ms(560)),
+            HoldOutcome::Tap
+        );
+        // Releasing an untracked source is ignored.
+        assert_eq!(
+            tracker.release(HoldSource::Space, t0 + ms(600)),
+            HoldOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn hold_clear_forgets_sources_and_boost() {
+        let mut tracker = HoldTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.press(HoldSource::Space, t0));
+        assert!(tracker.maybe_activate(t0 + ms(250)));
+        assert!(tracker.clear());
+        assert!(!tracker.is_active());
+        assert_eq!(
+            tracker.release(HoldSource::Space, t0 + ms(400)),
+            HoldOutcome::Ignored
+        );
+        assert!(!tracker.clear());
     }
 }
