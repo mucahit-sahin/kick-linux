@@ -4,6 +4,7 @@ mod discord;
 mod download;
 mod dvr;
 mod fmt;
+mod inhibit;
 mod mpv;
 mod ui;
 mod vod;

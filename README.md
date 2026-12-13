@@ -42,6 +42,8 @@ Player — video playback with quality, speed and silence controls:
 - Silence threshold (dB) and minimum silence duration adjustable from the menu
 - Discord Rich Presence while watching a livestream or a replay (off by default,
   toggle from the app menu)
+- Keeps the computer awake while a stream or video is playing; the inhibition is
+  released when playback is paused, stopped or the app exits
 - Store followed channels in `~/.config/kick-lite/config.json`
 - Wayland and X11 support
 - Does not load visual thumbnails or chat; keeps memory usage low
@@ -82,6 +84,18 @@ home page, or **Open in mini player** on a channel page. These controls appear
 only while at least one stream is already playing. Clicking one opens the
 player screen: the current stream stays in the main view and the new one
 appears as a mini tile. Click a mini player to make it the focused stream.
+
+## Sleep / suspend while watching
+
+Kick Lite automatically prevents the system from going to sleep while any
+stream is actively playing, in the main view or in a mini player. As soon as
+you pause, stop or close the stream (or quit the app), the inhibition is
+released and the machine can sleep normally again. No configuration is needed.
+
+On Linux this is done through D-Bus: the freedesktop ScreenSaver inhibitor on
+the session bus and, where permitted, logind's `sleep` inhibitor on the system
+bus. Both are best-effort; if neither service is available, playback continues
+as usual and only the desktop's own idle timeout applies.
 
 ## Discord Rich Presence
 

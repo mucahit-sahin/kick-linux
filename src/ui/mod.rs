@@ -6,7 +6,7 @@ pub mod home;
 pub mod multi;
 pub mod player;
 
-use crate::{api, config, discord, download, dvr, fmt, mpv, vod};
+use crate::{api, config, discord, download, dvr, fmt, inhibit, mpv, vod};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -359,6 +359,8 @@ pub struct App {
     pub cfg: RefCell<config::Config>,
     /// Discord Rich Presence client (enabled/disabled from the app menu).
     pub discord: RefCell<discord::RichPresence>,
+    /// Keeps the machine awake while any stream is playing.
+    sleep_inhibitor: inhibit::SleepInhibitor,
     /// Rolling RMS history used to derive the automatic silence threshold.
     auto_levels: RefCell<Vec<f64>>,
     /// Last threshold derived from the audio; `None` until enough samples exist.
@@ -695,6 +697,7 @@ impl App {
             language: RefCell::new(language),
             cfg: RefCell::new(cfg),
             discord: RefCell::new(discord::RichPresence::new()),
+            sleep_inhibitor: inhibit::SleepInhibitor::new(),
             auto_levels: RefCell::new(Vec::new()),
             auto_db: Cell::new(None),
             last_auto_apply: Cell::new(None),
@@ -1352,6 +1355,7 @@ impl App {
                 let cfg = a.cfg.borrow().clone();
                 let _ = config::save(&cfg);
                 a.drain_minis();
+                a.sleep_inhibitor.set_playing(false);
                 a.discord.borrow_mut().shutdown();
                 a.player.shutdown();
                 // Timeouts hold the App with an Rc and can keep the main loop alive.
@@ -3726,6 +3730,21 @@ impl App {
         }
     }
 
+    /// Inhibits system sleep while at least one stream is actively playing.
+    /// Runs before the player-page early return so mini players keep the
+    /// machine awake even while another page is shown.
+    fn update_sleep_inhibitor(&self) {
+        let main = self.current_media.borrow().is_some()
+            && self.phase.get() != Phase::Ended
+            && !self.player.is_paused()
+            && !self.player.is_idle();
+        let mini = self.mini_players.borrow().iter().any(|slot| {
+            let player = slot.player.borrow();
+            !player.is_paused() && !player.is_idle()
+        });
+        self.sleep_inhibitor.set_playing(main || mini);
+    }
+
     // ---- player loop ----
 
     fn tick(self: &Rc<Self>) {
@@ -3740,6 +3759,7 @@ impl App {
         }
         self.sample_auto_silence();
         self.update_discord();
+        self.update_sleep_inhibitor();
 
         if self.stack.visible_child_name().as_deref() != Some("player") {
             return;
