@@ -130,6 +130,46 @@ pub(crate) fn timeshift_reached_live_edge_effective(
     )
 }
 
+/// Decides whether a rewound live stream has finished its recording and should
+/// hand off to the low-latency live stream. `force_end` is mpv's EOF/idle
+/// signal; at EOF mpv reports neither `time-pos` nor `duration`, so the normal
+/// proximity check cannot see the end of the recording on its own.
+pub(crate) fn timeshift_should_return_to_live(
+    force_end: bool,
+    phase_playing: bool,
+    paused: bool,
+    pending_seek: bool,
+    resume_pending: bool,
+    progressed: bool,
+    position: Option<f64>,
+    duration: Option<f64>,
+    estimate: Option<f64>,
+    epsilon: f64,
+) -> bool {
+    if !phase_playing || paused || pending_seek || resume_pending || !progressed {
+        return false;
+    }
+    // At mpv EOF, time-pos and duration are both unavailable, so the proximity
+    // check below would always say "not at the edge" and the player would
+    // report "stream ended" instead of switching to live. The guards above
+    // already prove this is a genuinely playing, progressed stream; EOF itself
+    // is then sufficient. Without EOF, keep the strict position check.
+    if force_end {
+        return true;
+    }
+    timeshift_reached_live_edge_effective(
+        phase_playing,
+        paused,
+        pending_seek,
+        resume_pending,
+        progressed,
+        position,
+        duration,
+        estimate,
+        epsilon,
+    )
+}
+
 /// Pure rewound check. A stream is rewound iff a DVR proxy is attached and the
 /// played URL differs from the live master.
 pub(crate) fn rewound_url(dvr_present: bool, url: &str, master: &str) -> bool {
@@ -3344,20 +3384,21 @@ impl App {
         // Effective length: a growing EVENT playlist may keep mpv `duration`
         // at its load-time value; the proxy `estimate` tracks real growth.
         let estimate = self.dvr().map(|proxy| proxy.elapsed_secs());
-        // `force_end` (mpv EOF/idle) is NOT a shortcut: still require progress,
-        // no pending seek, not paused, and position near the real end.
-        let reached = timeshift_reached_live_edge_effective(
-            true,
-            false,
+        // mpv EOF/idle still has to pass the same guards (playing, not paused,
+        // no pending seek, real progress) — but at EOF it reports no position
+        // and no duration, so only `force_end` can identify the end there.
+        let reached = timeshift_should_return_to_live(
+            force_end,
+            self.phase.get() == Phase::Playing,
+            self.player.is_paused(),
             page.pending_seek.get().is_some(),
             self.resume_pending.get().is_some(),
             self.dvr_progressed.get(),
-            self.player.position(),
+            position,
             self.player.duration(),
             estimate,
             LIVE_EDGE_EPSILON_SECS,
         );
-        let _ = force_end;
         if !reached {
             self.pending_live_seek.set(None);
             return false;
@@ -4267,7 +4308,7 @@ pub fn vod_subtitle(vod: &api::Vod) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_threshold, effective_duration, rewound_url, silence_allowed_for, speed_needs_catch_up, timeshift_reached_live_edge, timeshift_reached_live_edge_effective, Duration, HoldOutcome, HoldSource, HoldTracker, Instant, MediaKind, LIVE_EDGE_EPSILON_SECS};
+    use super::{auto_threshold, effective_duration, rewound_url, silence_allowed_for, speed_needs_catch_up, timeshift_reached_live_edge, timeshift_reached_live_edge_effective, timeshift_should_return_to_live, Duration, HoldOutcome, HoldSource, HoldTracker, Instant, MediaKind, LIVE_EDGE_EPSILON_SECS};
 
     #[test]
     fn needs_enough_audio_samples() {
@@ -4381,6 +4422,38 @@ mod tests {
         // Live at the edge: never. Rewound live (timeshift, dvr_active): yes.
         assert!(!silence_allowed_for(MediaKind::Live, false));
         assert!(silence_allowed_for(MediaKind::Live, true));
+    }
+
+    #[test]
+    fn eof_hands_off_to_live_at_the_end_of_the_recording() {
+        // mpv 0.42 reports time-pos=nil and duration=nil at EOF (verified with a
+        // local clip), while the DVR proxy still knows the recording length.
+        // Catching up at 2x through a 40-minute recording must land on live,
+        // not show "Live stream ended".
+        let estimate = Some(2400.0);
+        let eps = LIVE_EDGE_EPSILON_SECS;
+        assert!(timeshift_should_return_to_live(
+            true, true, false, false, false, true, None, None, estimate, eps,
+        ));
+        // The EOF signal alone is not enough: transient idle, a paused stream
+        // or a drag must never jump to live early.
+        assert!(!timeshift_should_return_to_live(
+            true, true, false, true, false, true, None, None, estimate, eps,
+        ));
+        assert!(!timeshift_should_return_to_live(
+            true, true, true, false, false, true, None, None, estimate, eps,
+        ));
+        assert!(!timeshift_should_return_to_live(
+            true, true, false, false, false, false, None, None, estimate, eps,
+        ));
+        // Without EOF, an unknown position still must not trigger a handoff.
+        assert!(!timeshift_should_return_to_live(
+            false, true, false, false, false, true, None, None, estimate, eps,
+        ));
+        // The normal near-edge handoff is unchanged.
+        assert!(timeshift_should_return_to_live(
+            false, true, false, false, false, true, Some(2395.0), None, estimate, eps,
+        ));
     }
 
     #[test]
