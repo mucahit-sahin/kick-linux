@@ -3,7 +3,9 @@
 //! Kick prepends a short group of ad segments to every replay playlist, then
 //! inserts an `EXT-X-DISCONTINUITY` before the actual recording. Seeking past
 //! that boundary makes mpv stall (audio queues fill, no video frames arrive), so
-//! the ad has to be removed from the playlist instead.
+//! the ad has to be removed from the playlist instead. An interrupted stream
+//! also gets a discontinuity where it resumed — that one follows hours of
+//! recording, not an ad, so only a first group shorter than 60s is stripped.
 //!
 //! The proxy serves a rewritten master whose variants point back to it, and a
 //! rewritten media playlist per variant with the ad segments dropped and all
@@ -259,28 +261,46 @@ fn rewrite_master(text: &str, base: &str, addr: &str) -> String {
     out
 }
 
+/// A first segment group at least this long is recording, not a pre-roll ad
+/// (real ads run ~30s). Interrupted streams carry an `EXT-X-DISCONTINUITY`
+/// where playback resumed, hours into the playlist.
+const MAX_AD_SECS: f64 = 60.0;
+
 /// Lines occupied by the pre-roll ad: from the first segment tag up to (but
 /// not including) the `EXT-X-DISCONTINUITY` that precedes the real content.
-/// Shared with the downloader so offline replays are ad-free too.
+/// Only returned when that first group totals under [`MAX_AD_SECS`]; a longer
+/// group is the recording itself and nothing is stripped. Shared with the
+/// downloader so offline replays are ad-free too.
 pub fn ad_range(text: &str) -> Option<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let first_inf = lines
         .iter()
         .position(|line| line.trim().starts_with("#EXTINF:"))?;
     let mut segments = 0;
+    let mut duration = 0.0;
     for (index, line) in lines.iter().enumerate().skip(first_inf) {
         let line = line.trim();
-        if line.starts_with("#EXTINF:") {
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
             segments += 1;
+            let seconds = rest
+                .split(',')
+                .next()
+                .and_then(|part| part.trim().parse::<f64>().ok());
+            // An unparsable duration cannot prove a short ad; keep everything.
+            match seconds {
+                Some(seconds) if seconds.is_finite() && seconds >= 0.0 => duration += seconds,
+                _ => return None,
+            }
         } else if line == "#EXT-X-DISCONTINUITY" && segments > 0 {
-            return Some((first_inf, index));
+            return (duration < MAX_AD_SECS).then_some((first_inf, index));
         }
     }
     None
 }
 
 /// Drops the ad segment group at the start of a media playlist. The content
-/// begins at the first `EXT-X-DISCONTINUITY` that follows actual segments.
+/// begins at the first `EXT-X-DISCONTINUITY`, unless that group is too long
+/// to be an ad (see [`ad_range`]), in which case the playlist is kept whole.
 fn strip_ad(text: &str, base: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let Some((first_inf, cut)) = ad_range(text) else {
@@ -364,6 +384,32 @@ mod tests {
         assert!(out.contains("https://cdn.example.com/v/content/0.ts"));
         assert_eq!(out.matches("#EXTINF:").count(), 2);
         assert!(out.matches("#EXT-X-DISCONTINUITY\n").count() >= 1);
+    }
+
+    #[test]
+    fn keeps_a_long_first_group_before_a_discontinuity() {
+        // Interrupted stream: the discontinuity marks where it resumed, hours
+        // in — not an ad boundary. Nothing may be dropped.
+        let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
+        for i in 0..7 {
+            playlist.push_str(&format!("#EXTINF:10.0,\ncontent/{i}.ts\n"));
+        }
+        playlist.push_str("#EXT-X-DISCONTINUITY\n#EXTINF:10.0,\ncontent/7.ts\n");
+        let out = strip_ad(&playlist, "https://cdn.example.com/v/0.m3u8");
+        assert_eq!(out.matches("#EXTINF:").count(), 8);
+        assert!(out.contains("https://cdn.example.com/v/content/0.ts"));
+        assert!(out.contains("https://cdn.example.com/v/content/7.ts"));
+        assert_eq!(ad_range(&playlist), None);
+    }
+
+    #[test]
+    fn keeps_a_first_group_of_exactly_sixty_seconds() {
+        let playlist = "#EXTM3U\n\
+            #EXTINF:30.0,\ncontent/0.ts\n#EXTINF:30.0,\ncontent/1.ts\n\
+            #EXT-X-DISCONTINUITY\n#EXTINF:10.0,\ncontent/2.ts\n";
+        assert_eq!(ad_range(playlist), None);
+        let out = strip_ad(playlist, "https://cdn.example.com/v/0.m3u8");
+        assert_eq!(out.matches("#EXTINF:").count(), 3);
     }
 
     #[test]
